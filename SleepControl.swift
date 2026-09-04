@@ -320,8 +320,9 @@ final class Controller: NSObject, NSMenuDelegate {
         timers = readTimers()
         authorized = isAuthorized()
         lidStaysAwake = readLidStaysAwake()
-        // The crossed-out Z is the "will not sleep" state, which is what the lid toggle controls.
-        let image = Controller.menuBarIcon(lidStaysAwake ? "MenuBarZSlash" : "MenuBarZ")
+        // The Z Z is the app's mark, so crossing it out reads as "this feature is off":
+        // plain when the lid toggle is on, struck through when it is off.
+        let image = Controller.menuBarIcon(lidStaysAwake ? "MenuBarZ" : "MenuBarZSlash")
         image?.accessibilityDescription = lidStaysAwake ? "Stays awake when lid closed" : "Sleeps when lid closed"
         statusItem.button?.image = image
         statusItem.button?.toolTip = (lidStaysAwake ? "Lid closed: stays awake" : "Lid closed: sleeps")
