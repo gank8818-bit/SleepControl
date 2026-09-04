@@ -1,0 +1,39 @@
+#!/bin/bash
+# Builds SleepControl.app from a single Swift file and installs it to ~/Applications.
+# No Xcode project, no dependencies. Rerun after editing SleepControl.swift.
+set -euo pipefail
+
+SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP="$SRC_DIR/build/SleepControl.app"
+DEST="$HOME/Applications"
+
+echo "==> Compiling"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+swiftc -O -parse-as-library \
+    -o "$APP/Contents/MacOS/SleepControl" \
+    "$SRC_DIR/SleepControl.swift"
+
+echo "==> Assembling bundle"
+cp "$SRC_DIR/Info.plist" "$APP/Contents/Info.plist"
+# Dock icon (.icns) plus the two menu bar template images.
+for res in SleepControl.icns MenuBarZ.png MenuBarZSlash.png; do
+    [ -f "$SRC_DIR/$res" ] && cp "$SRC_DIR/$res" "$APP/Contents/Resources/$res"
+done
+
+echo "==> Signing (ad-hoc)"
+codesign --force --sign - "$APP"
+
+echo "==> Installing to $DEST"
+mkdir -p "$DEST"
+# Quit a running copy so the binary can be replaced cleanly.
+pkill -f "SleepControl.app/Contents/MacOS/SleepControl" 2>/dev/null || true
+rm -rf "$DEST/SleepControl.app"
+cp -R "$APP" "$DEST/SleepControl.app"
+
+# Drop the staging bundle: leaving it on disk registers a second app with the same
+# bundle ID, and LaunchServices can then resolve the icon (or the login item) to it.
+rm -rf "$SRC_DIR/build"
+
+echo "==> Done: $DEST/SleepControl.app"
+echo "    Launch with: open '$DEST/SleepControl.app'"
