@@ -7,12 +7,25 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP="$SRC_DIR/build/SleepControl.app"
 DEST="$HOME/Applications"
 
-echo "==> Compiling"
+# swiftc otherwise targets the SDK's own OS version, which would refuse to launch on
+# anything older than the machine that built it. Pin it, and ship both slices so the
+# app runs on Intel Macs as well as Apple silicon.
+DEPLOYMENT_TARGET=15.0
+ARCHS="arm64 x86_64"
+
+echo "==> Compiling (macOS $DEPLOYMENT_TARGET, $ARCHS)"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-swiftc -O -parse-as-library \
-    -o "$APP/Contents/MacOS/SleepControl" \
-    "$SRC_DIR/SleepControl.swift"
+SLICES=$(mktemp -d)
+trap 'rm -rf "$SLICES"' EXIT
+for arch in $ARCHS; do
+    swiftc -O -parse-as-library \
+        -target "${arch}-apple-macos${DEPLOYMENT_TARGET}" \
+        -o "$SLICES/SleepControl-$arch" \
+        "$SRC_DIR/SleepControl.swift"
+done
+lipo -create -output "$APP/Contents/MacOS/SleepControl" \
+    $(for arch in $ARCHS; do echo "$SLICES/SleepControl-$arch"; done)
 
 echo "==> Assembling bundle"
 cp "$SRC_DIR/Info.plist" "$APP/Contents/Info.plist"

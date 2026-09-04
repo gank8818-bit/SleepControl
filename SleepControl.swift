@@ -488,8 +488,7 @@ final class Controller: NSObject, NSMenuDelegate {
         confirm.informativeText = "Removes \(kSudoersPath). Sleep settings you already applied stay as they are — you just won't be able to change them from this menu until you set permissions up again."
         confirm.addButton(withTitle: "Revoke")
         confirm.addButton(withTitle: "Cancel")
-        NSApp.activate(ignoringOtherApps: true)
-        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+        guard present(confirm) == .alertFirstButtonReturn else { return }
         _ = removeSudoers()
         refresh()
     }
@@ -505,6 +504,23 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
+
+    /// Runs a modal so that it is actually visible.
+    ///
+    /// An accessory app that is not frontmost cannot raise one: macOS 14 restricted
+    /// activation, so the modal call returns immediately without ever drawing a window.
+    /// That bites any alert raised from an async callback such as an update check, though
+    /// not one raised straight from a menu click, which is briefly active. Becoming a
+    /// regular app for the duration restores activation rights, and dropping back to
+    /// accessory afterwards keeps a Dock icon from lingering.
+    @discardableResult
+    private func present(_ a: NSAlert) -> NSApplication.ModalResponse {
+        let wasAccessory = NSApp.activationPolicy() == .accessory
+        if wasAccessory { NSApp.setActivationPolicy(.regular) }
+        NSApp.activate(ignoringOtherApps: true)
+        defer { if wasAccessory { NSApp.setActivationPolicy(.accessory) } }
+        return a.runModal()
+    }
 
     // MARK: Updates
 
@@ -554,9 +570,8 @@ final class Controller: NSObject, NSMenuDelegate {
         a.addButton(withTitle: "Update Now")
         a.addButton(withTitle: "Release Notes")
         a.addButton(withTitle: "Later")
-        NSApp.activate(ignoringOtherApps: true)
 
-        switch a.runModal() {
+        switch present(a) {
         case .alertFirstButtonReturn:
             updating = true
             statusItem.button?.appearsDisabled = true
@@ -605,8 +620,7 @@ final class Controller: NSObject, NSMenuDelegate {
             a.addButton(withTitle: "Adjust Both to \(fmt(value))")
             a.addButton(withTitle: "Set Anyway")
             a.addButton(withTitle: "Cancel")
-            NSApp.activate(ignoringOtherApps: true)
-            switch a.runModal() {
+            switch present(a) {
             case .alertFirstButtonReturn:
                 writes.append((key == "displaysleep" ? "sleep" : "displaysleep", value))
             case .alertSecondButtonReturn:
@@ -640,10 +654,9 @@ final class Controller: NSObject, NSMenuDelegate {
         field.stringValue = "\(timers.value(key))"
         a.accessoryView = field
 
-        NSApp.activate(ignoringOtherApps: true)
         a.window.initialFirstResponder = field
 
-        guard a.runModal() == .alertFirstButtonReturn else { return nil }
+        guard present(a) == .alertFirstButtonReturn else { return nil }
         let text = field.stringValue.trimmingCharacters(in: .whitespaces)
         guard let v = Int(text), v >= 0, v <= 1440 else {
             alert("Not a valid interval", "Enter a whole number of minutes between 0 and 1440.", style: .warning)
@@ -658,8 +671,7 @@ final class Controller: NSObject, NSMenuDelegate {
         a.informativeText = body
         a.alertStyle = style
         a.addButton(withTitle: "OK")
-        NSApp.activate(ignoringOtherApps: true)
-        a.runModal()
+        present(a)
     }
 }
 
