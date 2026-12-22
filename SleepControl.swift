@@ -48,51 +48,100 @@ struct Timers {
     func split(_ key: String) -> Bool { ac[key] != nil && batt[key] != nil && ac[key] != batt[key] }
 }
 
-/// Parses `pmset -g custom`, which prints an indented `key   value` block per power source.
-func readTimers() -> Timers {
+/// Parses `pmset -g custom`, which prints a block per power source.
+func parseTimers(_ output: String) -> Timers {
     var t = Timers()
-    let r = run("/usr/bin/pmset", ["-g", "custom"])
-    guard r.ok else { return t }
     var section = ""
-    for rawLine in r.out.split(separator: "\n", omittingEmptySubsequences: false) {
-        let line = rawLine.trimmingCharacters(in: .whitespaces)
-        if line.hasPrefix("AC Power") { section = "ac"; continue }
-        if line.hasPrefix("Battery Power") { section = "batt"; continue }
-        let parts = line.split(separator: " ", omittingEmptySubsequences: true)
-        // Only single-token keys interest us; "Sleep On Power Button 1" is skipped by this.
-        guard parts.count == 2, let v = Int(parts[1]) else { continue }
-        let key = String(parts[0])
-        if section == "ac" { t.ac[key] = v } else if section == "batt" { t.batt[key] = v }
+    for line in output.split(separator: "\n") {
+        let fields = line.split(whereSeparator: \.isWhitespace)
+        if fields.last?.hasSuffix(":") == true {
+            section = fields.first.map(String.init) ?? ""
+            continue
+        }
+        guard fields.count == 2, let v = Int(fields[1]) else { continue }
+        let key = String(fields[0])
+        if section == "AC" { t.ac[key] = v } else if section == "Battery" { t.batt[key] = v }
     }
     return t
 }
 
-/// Whether the Mac is set to stay awake with the lid shut.
-///
-/// `disablesleep` is undocumented in the macOS 26 `pmset` man page and absent from
-/// `pmset -g cap`, but it is still honoured. It is *not* echoed by `pmset -g custom`
-/// alongside the timers -- the live `pmset -g` output reports it as `SleepDisabled`,
-/// tab-separated rather than space-separated.
-func readLidStaysAwake() -> Bool {
-    let r = run("/usr/bin/pmset", ["-g"])
-    guard r.ok else { return false }
-    for line in r.out.split(separator: "\n") {
-        let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-        if parts.count == 2, parts[0] == "SleepDisabled" { return parts[1] == "1" }
-    }
-    return false
+func readTimers() -> Timers {
+    let r = run("/usr/bin/pmset", ["-g", "custom"])
+    return r.ok ? parseTimers(r.out) : Timers()
 }
 
-func writeLidStaysAwake(_ stayAwake: Bool) -> Result {
-    run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", stayAwake ? "1" : "0"])
+/// The saved timers don't include the global sleep switch or active assertions.
+/// A valid `pmset -g` may omit SleepDisabled when it has never been set.
+struct LivePower {
+    var sleepDisabled = false
+    var displayBlockers: String?
+    var systemBlockers: String?
+
+    init?(_ output: String) {
+        var sawTimer = false
+        for line in output.split(separator: "\n") {
+            let fields = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+            guard let key = fields.first else { continue }
+            if key == "SleepDisabled" {
+                guard fields.count == 2, fields[1] == "0" || fields[1] == "1" else { return nil }
+                sleepDisabled = fields[1] == "1"
+                continue
+            }
+            guard key == "sleep" || key == "displaysleep", fields.count >= 2,
+                  Int(fields[1]) != nil else { continue }
+            sawTimer = true
+            guard fields.count == 3 else { continue }
+            let suffix = fields[2].trimmingCharacters(in: .whitespaces)
+            let prefix = key == "sleep" ? "(sleep prevented by " : "(display sleep prevented by "
+            guard suffix.hasPrefix(prefix), suffix.hasSuffix(")") else { continue }
+            let names = String(suffix.dropFirst(prefix.count).dropLast())
+            guard !names.isEmpty else { continue }
+            if key == "sleep" { systemBlockers = names } else { displayBlockers = names }
+        }
+        guard sawTimer else { return nil }
+    }
+
+    static func read() -> LivePower? {
+        let r = run("/usr/bin/pmset", ["-g"])
+        return r.ok ? LivePower(r.out) : nil
+    }
+
+    var blockers: [String] {
+        var lines: [String] = []
+        if let displayBlockers { lines.append("Display held awake by \(displayBlockers)") }
+        // powerd normally holds idle sleep while the display is on.
+        if let systemBlockers, systemBlockers != "powerd" {
+            lines.append("System held awake by \(systemBlockers)")
+        }
+        return lines
+    }
+}
+
+struct PowerChange {
+    var timers: [(String, Int)] = []
+    // nil preserves the user's override, including on display-only changes.
+    var disableSleep: Bool?
+
+    var setsSystemTimer: Bool { timers.contains { $0.0 == "sleep" && $0.1 > 0 } }
+
+    var arguments: [String] {
+        var args = ["-a"]
+        for (key, minutes) in timers { args += [key, String(minutes)] }
+        if let disableSleep { args += ["disablesleep", disableSleep ? "1" : "0"] }
+        return args
+    }
+
+    func matches(_ saved: Timers, _ live: LivePower?) -> Bool {
+        if let disableSleep, live?.sleepDisabled != disableSleep { return false }
+        let sources = [saved.ac, saved.batt].filter { !$0.isEmpty }
+        return timers.allSatisfy { key, value in
+            !sources.isEmpty && sources.allSatisfy { $0[key] == value }
+        }
+    }
 }
 
 func isAuthorized() -> Bool {
     run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-g"]).ok
-}
-
-func writeTimer(_ key: String, _ value: Int) -> Result {
-    run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", key, "\(value)"])
 }
 
 /// One admin prompt writes a NOPASSWD rule scoped to this user and /usr/bin/pmset only.
@@ -302,7 +351,7 @@ final class Controller: NSObject, NSMenuDelegate {
     private let menu = NSMenu()
     private var timers = Timers()
     private var authorized = false
-    private var lidStaysAwake = false
+    private var live: LivePower?
     private var updateTimer: Timer?
     private var updating = false
 
@@ -319,14 +368,19 @@ final class Controller: NSObject, NSMenuDelegate {
     private func refresh() {
         timers = readTimers()
         authorized = isAuthorized()
-        lidStaysAwake = readLidStaysAwake()
-        // The Z Z is the app's mark, so crossing it out reads as "this feature is off":
-        // plain when the lid toggle is on, struck through when it is off.
-        let image = Controller.menuBarIcon(lidStaysAwake ? "MenuBarZ" : "MenuBarZSlash")
-        image?.accessibilityDescription = lidStaysAwake ? "Stays awake when lid closed" : "Sleeps when lid closed"
+        live = LivePower.read()
+        guard let live else {
+            statusItem.button?.image = NSImage(systemSymbolName: "questionmark.circle",
+                                               accessibilityDescription: "Sleep status unavailable")
+            statusItem.button?.toolTip = "Could not read sleep status. Reopen the menu to retry."
+            return
+        }
+        let image = Controller.menuBarIcon(live.sleepDisabled ? "MenuBarZ" : "MenuBarZSlash")
+        let state = live.sleepDisabled ? "Stay Awake is on: system sleep paused" : "Stay Awake is off"
+        image?.accessibilityDescription = state
         statusItem.button?.image = image
-        statusItem.button?.toolTip = (lidStaysAwake ? "Lid closed: stays awake" : "Lid closed: sleeps")
-            + "  •  Display: \(fmt(timers.value("displaysleep")))  •  System: \(fmt(timers.value("sleep")))"
+        statusItem.button?.toolTip = ([state, header("Display Sleep", "displaysleep"),
+                                       header("System Sleep", "sleep")] + live.blockers).joined(separator: "\n")
     }
 
     private static var iconCache: [String: NSImage] = [:]
@@ -351,9 +405,10 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     private func header(_ label: String, _ key: String) -> String {
-        let ac = timers.ac[key] ?? 0
-        guard timers.split(key) else { return "\(label): \(fmt(ac))" }
-        return "\(label): \(fmt(ac)) (AC) / \(fmt(timers.batt[key] ?? 0)) (Batt)"
+        guard let value = timers.ac[key] ?? timers.batt[key] else { return "\(label): Unavailable" }
+        let paused = key == "sleep" && live?.sleepDisabled == true ? " (paused)" : ""
+        guard timers.split(key) else { return "\(label): \(fmt(value))\(paused)" }
+        return "\(label): \(fmt(value)) (AC) / \(fmt(timers.batt[key] ?? 0)) (Batt)\(paused)"
     }
 
     // MARK: Menu construction
@@ -361,6 +416,18 @@ final class Controller: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         refresh()
         menu.removeAllItems()
+
+        if let live {
+            if authorized {
+                let toggle = add(menu, "Stay Awake (Idle & Lid Closed)", #selector(toggleStayAwake))
+                toggle.state = live.sleepDisabled ? .on : .off
+            } else if live.sleepDisabled {
+                addDisabled(menu, "Stay Awake is on: system sleep paused")
+            }
+            for line in live.blockers { addDisabled(menu, line) }
+        } else {
+            addDisabled(menu, "Sleep status unavailable — reopen to retry")
+        }
 
         guard authorized else {
             add(menu, "Set Up Permissions…", #selector(setupPermissions))
@@ -371,9 +438,6 @@ final class Controller: NSObject, NSMenuDelegate {
             addFooter(menu)
             return
         }
-
-        let lid = add(menu, "Stay Awake When Lid Closed", #selector(toggleLidAwake))
-        lid.state = lidStaysAwake ? .on : .off
 
         menu.addItem(.separator())
 
@@ -452,14 +516,9 @@ final class Controller: NSObject, NSMenuDelegate {
 
     // MARK: Actions
 
-    @objc private func toggleLidAwake() {
-        let r = writeLidStaysAwake(!lidStaysAwake)
-        refresh()
-        guard r.ok else {
-            alert("Could not change lid behaviour",
-                  r.err.isEmpty ? "pmset exited with status \(r.status)." : r.err, style: .warning)
-            return
-        }
+    @objc private func toggleStayAwake() {
+        guard let live else { return }
+        save(PowerChange(disableSleep: !live.sleepDisabled))
     }
 
     @objc private func choose(_ sender: NSMenuItem) {
@@ -604,7 +663,7 @@ final class Controller: NSObject, NSMenuDelegate {
     /// pmset expects idle system sleep to be at or above display sleep (0 = never = infinite).
     /// Rather than write a pair macOS will complain about, offer to move the other timer too.
     private func apply(_ key: String, _ value: Int) {
-        var writes: [(String, Int)] = [(key, value)]
+        var change = PowerChange(timers: [(key, value)])
 
         let display = key == "displaysleep" ? value : timers.value("displaysleep")
         let system = key == "sleep" ? value : timers.value("sleep")
@@ -623,7 +682,7 @@ final class Controller: NSObject, NSMenuDelegate {
             a.addButton(withTitle: "Cancel")
             switch present(a) {
             case .alertFirstButtonReturn:
-                writes.append((key == "displaysleep" ? "sleep" : "displaysleep", value))
+                change.timers.append((key == "displaysleep" ? "sleep" : "displaysleep", value))
             case .alertSecondButtonReturn:
                 break
             default:
@@ -631,17 +690,47 @@ final class Controller: NSObject, NSMenuDelegate {
             }
         }
 
-        for (k, v) in writes {
-            let r = writeTimer(k, v)
-            guard r.ok else {
-                refresh()
-                alert("Could not change \(describe(k))",
-                      r.err.isEmpty ? "pmset exited with status \(r.status)." : r.err,
-                      style: .warning)
+        // Check the final pair, including Adjust Both, before making any writes.
+        if change.setsSystemTimer {
+            guard let current = LivePower.read() else {
+                alert("Could not check Stay Awake", "No settings were changed. Reopen the menu and try again.", style: .warning)
                 return
             }
+            if current.sleepDisabled {
+                let a = NSAlert()
+                a.messageText = "Turn off Stay Awake?"
+                a.informativeText = "Stay Awake blocks system sleep even with the lid open. Turn it off to use the \(fmt(value)) timer and allow sleep when the lid closes."
+                a.addButton(withTitle: "Turn Off & Set Timer")
+                a.addButton(withTitle: "Save Timer Paused")
+                a.addButton(withTitle: "Cancel")
+                switch present(a) {
+                case .alertFirstButtonReturn: change.disableSleep = false
+                case .alertSecondButtonReturn: break
+                default: return
+                }
+            }
         }
+        save(change)
+    }
+
+    private func save(_ change: PowerChange) {
+        let r = run("/usr/bin/sudo", ["-n", "/usr/bin/pmset"] + change.arguments)
         refresh()
+        guard r.ok else {
+            alert("Could not change sleep settings",
+                  r.err.isEmpty ? "pmset exited with status \(r.status)." : r.err, style: .warning)
+            return
+        }
+        guard change.matches(timers, live) else {
+            alert("Could not verify sleep settings",
+                  "macOS did not report the requested settings. Reopen the menu to check the current values.", style: .warning)
+            return
+        }
+        if let app = live?.displayBlockers,
+           change.disableSleep == false || change.timers.contains(where: { $0.1 > 0 }) {
+            alert("\(app) is keeping the display awake",
+                  "Your settings were saved, but this can also delay system sleep. Try leaving full screen, stopping playback, or quitting the app. Reopen the menu to check again.", style: .informational)
+        }
     }
 
     private func promptForCustom(_ key: String) -> Int? {
@@ -678,6 +767,7 @@ final class Controller: NSObject, NSMenuDelegate {
 
 // MARK: - Entry point
 
+#if !TESTING
 @main
 enum SleepControlApp {
     static func main() {
@@ -689,3 +779,4 @@ enum SleepControlApp {
         }
     }
 }
+#endif

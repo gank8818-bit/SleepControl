@@ -37,6 +37,12 @@ done
 echo "==> Signing (ad-hoc)"
 codesign --force --sign - "$APP"
 
+# Package or test without quitting or replacing the installed copy.
+if [[ "${1:-}" == "--build-only" ]]; then
+    echo "==> Done: $APP"
+    exit 0
+fi
+
 echo "==> Installing to $DEST"
 mkdir -p "$DEST"
 # Quit a running copy so the binary can be replaced cleanly.

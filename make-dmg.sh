@@ -5,7 +5,7 @@
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP="$HOME/Applications/SleepControl.app"
+APP="${1:-$HOME/Applications/SleepControl.app}"
 [ -d "$APP" ] || { echo "build first: ./build.sh" >&2; exit 1; }
 
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
@@ -25,7 +25,7 @@ SleepControl
 
 A menu bar app for macOS sleep settings.
 
-  * Stay Awake When Lid Closed - keep the Mac running with the lid shut
+  * Stay Awake - disable system sleep while idle AND with the lid shut
   * Display Sleep / System Sleep - set the idle timers, or turn them off
 
 INSTALL
@@ -69,6 +69,6 @@ TXT
 echo "==> Building image"
 rm -f "$DMG"
 hdiutil create -volname "SleepControl" -srcfolder "$STAGE" \
-    -ov -format UDZO -quiet "$DMG"
+    -ov -format UDZO "$DMG"
 
 echo "==> Done: $DMG  ($(du -h "$DMG" | cut -f1))"

@@ -7,16 +7,26 @@ remember `sudo pmset -a displaysleep 30` every time.
 
 ## What it does
 
-- **Stay Awake When Lid Closed** — toggles `disablesleep`, so shutting the lid leaves the
-  Mac running instead of putting it to sleep.
+- **Stay Awake (Idle & Lid Closed)** — disables system sleep even with the lid open.
+  This is the same macOS setting as **Stay Awake When Lid Closed** in v1.2.
 - **Display Sleep** — how long the screen waits before blanking (`displaysleep`), from
   1 minute to 60, plus *Never* and a custom value.
 - **System Sleep** — the same for whole-machine idle sleep (`sleep`), in a submenu.
 
 Settings are written with `pmset`, so they persist across reboots and shutdowns —
-unlike `caffeinate`, which only lasts as long as its process. The menu bar icon shows the
-lid state at a glance: a plain **Z Z** means the Mac sleeps when you close it, a crossed-out
-**Z Z** means it stays awake.
+unlike `caffeinate`, which only lasts as long as its process. A plain **Z Z** means
+Stay Awake is on. A crossed-out **Z Z** means it is off.
+
+## If the Mac doesn't sleep
+
+1. Turn **Stay Awake (Idle & Lid Closed)** off. When it's on, the system timer is
+   saved but paused. Choosing a finite **System Sleep** interval lets you turn off
+   Stay Awake and set the timer together. Choosing **Never** or changing only the
+   display timer leaves Stay Awake alone.
+2. Reopen the menu to check for apps holding the display or system awake. Stop
+   playback, leave full screen, or quit the named app, then check again. A display
+   held awake can also delay system sleep. SleepControl doesn't force sleep over
+   another app's request. For details, run `pmset -g assertions`.
 
 ## Install
 
@@ -54,6 +64,13 @@ No Xcode project and no dependencies — one Swift file compiled with `swiftc`.
 ./build.sh          # compile, bundle, ad-hoc sign, install to ~/Applications
 ./make-dmg.sh       # package the built app as SleepControl-<version>.dmg
 python3 make-icons.py   # regenerate icons from the source artwork
+
+# Test and package without replacing the installed app:
+mkdir -p build
+swiftc -D TESTING -parse-as-library SleepControl.swift Tests/SleepControlTests.swift -o build/tests
+./build/tests
+./build.sh --build-only
+./make-dmg.sh build/SleepControl.app
 ```
 
 | File | Purpose |
