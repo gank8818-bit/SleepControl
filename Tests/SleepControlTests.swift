@@ -1,9 +1,51 @@
 import Foundation
 
-// No AppKit event loop, sudo, or power setting changes. See README for invocation.
+/// Fake the privileged boundary; no test writes to pmset or starts AppKit.
+final class FakeMac {
+    var timers: Timers?
+    var disabled: Bool? = false
+    var saved = TimerProfile()
+    var commands: [[String]] = []
+    var failOn: String?
+    var skipWrite = false
+    var failSave = false
+
+    init(_ timers: Timers?) { self.timers = timers }
+
+    var io: ProfileIO {
+        ProfileIO(read: { self.timers }, sleepDisabled: { self.disabled }, write: { args in
+            self.commands.append(args)
+            if args == ["-a", "disablesleep", "0"] {
+                if !self.skipWrite { self.disabled = false }
+                return
+            }
+            precondition(self.saved.original != nil, "snapshot must precede any changes")
+            precondition(args[1] == "displaysleep" && args[3] == "sleep")
+            if args[0] == self.failOn { throw ProfileError.command("simulated failure") }
+            if self.skipWrite { return }
+            let pair = Intervals(display: Int(args[2])!, system: Int(args[4])!)
+            if args[0] == "-a" {
+                precondition(Array(args.dropFirst(5)) == ["disablesleep", "0"])
+                self.disabled = false
+                self.timers = self.timers?.mapValues { _ in pair }
+            } else {
+                precondition(args.count == 5)
+                self.timers?[PowerSource(rawValue: args[0])!] = pair
+            }
+        }, persist: { next in
+            if self.failSave { throw ProfileError.invalid }
+            self.saved = next
+        })
+    }
+}
+
+func expectFailure(_ work: () throws -> Void) {
+    do { try work(); fatalError("expected a failure") } catch { }
+}
+
 @main
 struct SleepControlTests {
-    static func main() {
+    static func main() throws {
         let paused = LivePower("""
             System-wide power settings:
              SleepDisabled\t\t1
@@ -19,41 +61,118 @@ struct SleepControlTests {
         precondition(!unset.sleepDisabled && unset.systemBlockers == "backupd, caffeinate")
         precondition(LivePower("SleepDisabled ?\nsleep 30") == nil)
         precondition(LivePower("") == nil)
-
-        let saved = parseTimers("""
+        let original = parseTimers("""
             Battery Power:\t
-             sleep\t30
-             displaysleep   10
+             sleep\t1
+             displaysleep   2
+             Sleep On Power Button 1
             AC Power:
-             sleep 30
-             displaysleep 10
-            """)
-        var timer = PowerChange(timers: [("sleep", 30)])
-        precondition(timer.setsSystemTimer)
-        precondition(timer.arguments == ["-a", "sleep", "30"])
-        precondition(timer.matches(saved, paused)) // Save Timer Paused
-        timer.disableSleep = false
-        precondition(timer.arguments == ["-a", "sleep", "30", "disablesleep", "0"])
-        precondition(timer.matches(saved, enabled))
-        precondition(!timer.matches(saved, paused))
-        precondition(!timer.matches(saved, nil))
-        var split = saved
-        split.batt["sleep"] = 20
-        precondition(!timer.matches(split, enabled))
-        precondition(!timer.matches(Timers(), enabled))
-        precondition(timer.matches(Timers(ac: saved.ac), enabled))
+             sleep 0
+             displaysleep 20
+            UPS Power:
+             displaysleep 7
+             sleep 45
+            """)!
+        precondition(original[.adapter] == Intervals(display: 20, system: 0))
+        precondition(original[.battery] == Intervals(display: 2, system: 1))
+        precondition(original[.ups] == Intervals(display: 7, system: 45))
+        precondition(parseTimers("Battery Power:\n sleep 5\nAC Power:\n sleep 0\n displaysleep 5") == nil)
+        precondition(parseTimers("AC Power:\n sleep 0\n displaysleep 5")?.count == 1)
+        precondition(parseTimers("") == nil)
 
-        let never = PowerChange(timers: [("sleep", 0)])
-        precondition(!never.setsSystemTimer && never.arguments == ["-a", "sleep", "0"])
-        var pair = PowerChange(timers: [("displaysleep", 10)])
-        precondition(!pair.setsSystemTimer && pair.arguments == ["-a", "displaysleep", "10"])
-        pair.timers.append(("sleep", 10)) // Adjust Both must also offer to resume sleep.
-        precondition(pair.setsSystemTimer)
-        pair.disableSleep = false
-        precondition(pair.arguments == ["-a", "displaysleep", "10", "sleep", "10", "disablesleep", "0"])
-        precondition(PowerChange(disableSleep: true).arguments == ["-a", "disablesleep", "1"])
-        precondition(PowerChange(disableSleep: false).matches(saved, enabled))
-        precondition(isNewer("v1.2.1", than: "1.2"))
-        print("SleepControl regression checks passed")
+        let legacy = FakeMac(original)
+        legacy.disabled = true
+        var migrated = TimerProfile()
+        try migrated.turnOff(io: legacy.io)
+        precondition(legacy.commands.isEmpty && legacy.disabled == true)
+        try migrated.turnOff(io: legacy.io, clearLegacyOverride: true)
+        precondition(!migrated.enabled && legacy.disabled == false && legacy.timers == original)
+        precondition(legacy.commands == [["-a", "disablesleep", "0"]])
+
+        let mac = FakeMac(original)
+        var profile = TimerProfile()
+        let chosen = Intervals(display: 5, system: 30)
+        try profile.edit(chosen, io: mac.io)
+        precondition(!profile.enabled && mac.commands.isEmpty && mac.timers == original)
+        precondition(mac.saved.custom == chosen)
+        mac.disabled = true // Legacy Stay Awake enabled before the switch.
+        try profile.turnOn(overrideRequests: false, io: mac.io)
+        precondition(mac.commands == [["-a", "displaysleep", "5", "sleep", "30", "disablesleep", "0"]])
+        precondition(profile.enabled && profile.original == original && mac.disabled == false)
+        precondition(mac.timers == original.mapValues { _ in chosen })
+        precondition(!profile.matches(mac.timers, sleepDisabled: true))
+        try profile.edit(Intervals(display: 3, system: 30), io: mac.io)
+        precondition(mac.timers?[.adapter] == Intervals(display: 3, system: 30))
+        try profile.edit(Intervals(display: 3, system: 12), io: mac.io)
+        try profile.turnOn(overrideRequests: true, io: mac.io)
+        precondition(profile.original == original && mac.timers?[.battery] == Intervals(display: 3, system: 12))
+        // A relaunch must neither lose the snapshot nor take a new one.
+        profile = try JSONDecoder().decode(TimerProfile.self, from: JSONEncoder().encode(mac.saved))
+        precondition(profile.original == original && profile.overrideRequests)
+        mac.failOn = "-b"
+        expectFailure { try profile.turnOff(io: mac.io) }
+        precondition(profile.enabled && mac.saved.original == original)
+        mac.failOn = nil
+        try profile.turnOff(io: mac.io)
+        precondition(!profile.enabled && mac.saved.original == nil && mac.timers == original)
+        precondition(mac.disabled == false && profile.custom == Intervals(display: 3, system: 12))
+        let afterOff = mac.commands.count
+        try profile.turnOff(io: mac.io)
+        precondition(mac.commands.count == afterOff)
+        mac.timers?[.battery] = Intervals(display: 4, system: 16)
+        let revised = mac.timers
+        try profile.turnOn(overrideRequests: false, io: mac.io)
+        try profile.turnOff(io: mac.io)
+        precondition(mac.timers == revised)
+
+        let desktop = FakeMac([.adapter: Intervals(display: 15, system: 60)])
+        try profile.turnOn(overrideRequests: false, io: desktop.io)
+        desktop.timers?[.ups] = Intervals(display: 7, system: 18)
+        try profile.edit(chosen, io: desktop.io)
+        try profile.turnOff(io: desktop.io)
+        precondition(desktop.timers == [.adapter: Intervals(display: 15, system: 60),
+                                        .ups: Intervals(display: 7, system: 18)])
+
+        let broken = FakeMac(nil)
+        expectFailure { try profile.turnOn(overrideRequests: false, io: broken.io) }
+        broken.timers = original
+        broken.failSave = true
+        expectFailure { try profile.turnOn(overrideRequests: false, io: broken.io) }
+        precondition(broken.commands.isEmpty && !profile.enabled)
+        broken.failSave = false
+        broken.skipWrite = true
+        expectFailure { try profile.turnOn(overrideRequests: true, io: broken.io) }
+        precondition(!profile.enabled && !broken.saved.enabled && broken.timers == original)
+        broken.skipWrite = false
+        broken.failOn = "-a"
+        expectFailure { try profile.turnOn(overrideRequests: true, io: broken.io) }
+        precondition(!profile.enabled && !broken.saved.enabled)
+
+        try profile.edit(Intervals(display: 1, system: 3), io: mac.io)
+        var clock = IdleDeadlines(now: 0)
+        precondition(clock.due(profile: profile, now: 500, idle: 500) == nil)
+        try profile.turnOn(overrideRequests: false, io: mac.io)
+        precondition(clock.due(profile: profile, now: 500, idle: 500) == nil)
+        try profile.turnOn(overrideRequests: true, io: mac.io)
+        clock = IdleDeadlines(now: 500)
+        precondition(clock.due(profile: profile, now: 510, idle: 500) == nil)
+        precondition(clock.due(profile: profile, now: 560, idle: 560) == .display)
+        precondition(clock.due(profile: profile, now: 562, idle: 562) == nil)
+        precondition(clock.due(profile: profile, now: 680, idle: 680) == .system)
+        precondition(clock.due(profile: profile, now: 690, idle: 690) == nil)
+        precondition(clock.due(profile: profile, now: 700, idle: 1) == nil)
+        precondition(clock.due(profile: profile, now: 759, idle: 60) == .display)
+        try profile.edit(Intervals(display: 1, system: 0), io: mac.io)
+        clock = IdleDeadlines(now: 0)
+        precondition(clock.due(profile: profile, now: 600, idle: 600) == .display)
+        precondition(clock.due(profile: profile, now: 610, idle: 610) == nil)
+        try profile.edit(Intervals(display: 0, system: 5), io: mac.io)
+        clock = IdleDeadlines(now: 0)
+        precondition(clock.due(profile: profile, now: 200, idle: 200) == nil)
+        precondition(clock.due(profile: profile, now: 300, idle: 300) == .system)
+        try profile.turnOff(io: mac.io)
+        precondition(clock.due(profile: profile, now: 800, idle: 400) == nil)
+        precondition(isNewer("v1.2.2", than: "1.2.1"))
+        print("SleepControl tests passed: profiles, storage, recovery, app blockers and idle deadlines")
     }
 }

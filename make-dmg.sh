@@ -25,8 +25,11 @@ SleepControl
 
 A menu bar app for macOS sleep settings.
 
-  * Stay Awake - disable system sleep while idle AND with the lid shut
-  * Display Sleep / System Sleep - set the idle timers, or turn them off
+  * On uses your Display Off and System Sleep timers.
+  * Off restores your previous macOS timers for each power source.
+  * While Off, you can edit the saved timers without changing macOS.
+  * To follow timers during playback, select Ignore App Sleep Delays
+    when turning On. This may interrupt calls or downloads.
 
 INSTALL
 -------
@@ -60,10 +63,10 @@ install them itself. "Check for Updates..." does it on demand.
 
 UNINSTALL
 ---------
+Select Off in SleepControl first to restore your previous macOS timers.
     rm -rf /Applications/SleepControl.app
     rm -f  ~/Library/LaunchAgents/com.kgan.sleepcontrol.plist
     sudo rm -f /etc/sudoers.d/sleepcontrol
-    sudo pmset -a displaysleep 10 sleep 1 disablesleep 0
 TXT
 
 echo "==> Building image"

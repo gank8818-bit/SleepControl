@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds SleepControl.app from a single Swift file and installs it to ~/Applications.
+# Builds SleepControl.app from Swift sources and installs it to ~/Applications.
 # No Xcode project, no dependencies. Rerun after editing SleepControl.swift.
 set -euo pipefail
 
@@ -22,7 +22,7 @@ for arch in $ARCHS; do
     swiftc -O -parse-as-library \
         -target "${arch}-apple-macos${DEPLOYMENT_TARGET}" \
         -o "$SLICES/SleepControl-$arch" \
-        "$SRC_DIR/SleepControl.swift"
+        "$SRC_DIR/SleepControl.swift" "$SRC_DIR/TimerProfile.swift"
 done
 lipo -create -output "$APP/Contents/MacOS/SleepControl" \
     $(for arch in $ARCHS; do echo "$SLICES/SleepControl-$arch"; done)

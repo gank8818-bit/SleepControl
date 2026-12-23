@@ -1,32 +1,36 @@
 # SleepControl
 
-A macOS menu bar app for the sleep settings `pmset` controls, so you don't have to
-remember `sudo pmset -a displaysleep 30` every time.
+Choose which idle timers your Mac uses, right from the menu bar.
 
-![menu bar](MenuBarZ.png)
+| Menu bar | What happens |
+| --- | --- |
+| **On** | SleepControl applies your **Display Off** and **System Sleep** timers. Changing either one takes effect immediately. |
+| **Off** | Your previous macOS timers are restored for each power source. You can still edit your SleepControl timers for next time. |
 
-## What it does
+**Example:** Set Display Off to **5 min** and System Sleep to **30 min**. Choose **On**.
+After five minutes without input, the screen can go dark while the Mac keeps working.
+After 30 minutes of total inactivity, the Mac can sleep. Using the Mac resets both timers.
+Choosing **Never** disables only that timer. System sleep also turns off the display.
 
-- **Stay Awake (Idle & Lid Closed)** — disables system sleep even with the lid open.
-  This is the same macOS setting as **Stay Awake When Lid Closed** in v1.2.
-- **Display Sleep** — how long the screen waits before blanking (`displaysleep`), from
-  1 minute to 60, plus *Never* and a custom value.
-- **System Sleep** — the same for whole-machine idle sleep (`sleep`), in a submenu.
+## Switching between profiles
 
-Settings are written with `pmset`, so they persist across reboots and shutdowns —
-unlike `caffeinate`, which only lasts as long as its process. A plain **Z Z** means
-Stay Awake is on. A crossed-out **Z Z** means it is off.
+- The first launch starts **Off**, without changing macOS. Each time you switch On,
+  SleepControl saves the current macOS timers so you can restore them later. Changes
+  made in System Settings while Off become the next baseline.
+- Your choices and the original timers survive updates and restarts. Quitting does
+  not undo the power settings. To restore them, choose **Off** before quitting.
+- Upgrading from v1.2.1 or earlier? **On** no longer means “Stay Awake”. It enables
+  sleep and uses your timers. The first snapshot uses the settings currently on the
+  Mac; earlier versions didn't save the settings they replaced.
 
-## If the Mac doesn't sleep
+## If another app keeps the Mac awake
 
-1. Turn **Stay Awake (Idle & Lid Closed)** off. When it's on, the system timer is
-   saved but paused. Choosing a finite **System Sleep** interval lets you turn off
-   Stay Awake and set the timer together. Choosing **Never** or changing only the
-   display timer leaves Stay Awake alone.
-2. Reopen the menu to check for apps holding the display or system awake. Stop
-   playback, leave full screen, or quit the named app, then check again. A display
-   held awake can also delay system sleep. SleepControl doesn't force sleep over
-   another app's request. For details, run `pmset -g assertions`.
+macOS normally respects app requests to delay sleep. Open SleepControl to see which
+apps are delaying it. To follow your timers anyway, select **Ignore App Sleep Delays**
+while On. This is optional because it can interrupt calls, playback and downloads.
+It requires SleepControl to be running and applies only to the active user session.
+It checks elapsed idle time, not keystrokes. The Mac still controls whether to honor
+a sleep request. **Off** stops these requests.
 
 ## Install
 
@@ -58,7 +62,7 @@ install a new version itself. **Check for Updates…** runs it on demand.
 
 ## Building
 
-No Xcode project and no dependencies — one Swift file compiled with `swiftc`.
+No Xcode project or external dependencies. Build with `swiftc`.
 
 ```sh
 ./build.sh          # compile, bundle, ad-hoc sign, install to ~/Applications
@@ -67,7 +71,7 @@ python3 make-icons.py   # regenerate icons from the source artwork
 
 # Test and package without replacing the installed app:
 mkdir -p build
-swiftc -D TESTING -parse-as-library SleepControl.swift Tests/SleepControlTests.swift -o build/tests
+swiftc -D TESTING -parse-as-library SleepControl.swift TimerProfile.swift Tests/SleepControlTests.swift -o build/tests
 ./build/tests
 ./build.sh --build-only
 ./make-dmg.sh build/SleepControl.app
@@ -75,22 +79,19 @@ swiftc -D TESTING -parse-as-library SleepControl.swift Tests/SleepControlTests.s
 
 | File | Purpose |
 |---|---|
-| `SleepControl.swift` | The whole app — AppKit `NSStatusItem`, no dependencies |
+| `SleepControl.swift` | AppKit menu, permissions, power settings and updater |
+| `TimerProfile.swift` | Timer profiles, verified restore and optional idle deadlines |
 | `build.sh` | Compile → `.app` bundle → ad-hoc sign → install |
 | `make-dmg.sh` | Package for distribution |
 | `make-icons.py` | Cut the app icon and menu bar templates from the source PNGs |
 
-## Notes
-
-`disablesleep` is undocumented in the macOS 26 `pmset` man page and absent from
-`pmset -g cap`, but it is still honoured. It doesn't appear in `pmset -g custom` either —
-the live `pmset -g` output reports it as `SleepDisabled`.
-
 ## Uninstall
+
+Select **Off** first, then quit. If you need to locate a saved snapshot, it is in
+`~/Library/Application Support/SleepControl/Timers.json`.
 
 ```sh
 rm -rf /Applications/SleepControl.app
 rm -f  ~/Library/LaunchAgents/com.kgan.sleepcontrol.plist
 sudo rm -f /etc/sudoers.d/sleepcontrol
-sudo pmset -a displaysleep 10 sleep 1 disablesleep 0
 ```

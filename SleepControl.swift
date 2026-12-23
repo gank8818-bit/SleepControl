@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit
 
 // MARK: - Constants
 
@@ -40,34 +41,9 @@ func run(_ path: String, _ args: [String]) -> Result {
 
 // MARK: - pmset state
 
-struct Timers {
-    var ac: [String: Int] = [:]
-    var batt: [String: Int] = [:]
-
-    func value(_ key: String) -> Int { ac[key] ?? batt[key] ?? 0 }
-    func split(_ key: String) -> Bool { ac[key] != nil && batt[key] != nil && ac[key] != batt[key] }
-}
-
-/// Parses `pmset -g custom`, which prints a block per power source.
-func parseTimers(_ output: String) -> Timers {
-    var t = Timers()
-    var section = ""
-    for line in output.split(separator: "\n") {
-        let fields = line.split(whereSeparator: \.isWhitespace)
-        if fields.last?.hasSuffix(":") == true {
-            section = fields.first.map(String.init) ?? ""
-            continue
-        }
-        guard fields.count == 2, let v = Int(fields[1]) else { continue }
-        let key = String(fields[0])
-        if section == "AC" { t.ac[key] = v } else if section == "Battery" { t.batt[key] = v }
-    }
-    return t
-}
-
-func readTimers() -> Timers {
+func readTimers() -> Timers? {
     let r = run("/usr/bin/pmset", ["-g", "custom"])
-    return r.ok ? parseTimers(r.out) : Timers()
+    return r.ok ? parseTimers(r.out) : nil
 }
 
 /// The saved timers don't include the global sleep switch or active assertions.
@@ -117,27 +93,27 @@ struct LivePower {
     }
 }
 
-struct PowerChange {
-    var timers: [(String, Int)] = []
-    // nil preserves the user's override, including on display-only changes.
-    var disableSleep: Bool?
+private let profileURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("SleepControl/Timers.json")
 
-    var setsSystemTimer: Bool { timers.contains { $0.0 == "sleep" && $0.1 > 0 } }
-
-    var arguments: [String] {
-        var args = ["-a"]
-        for (key, minutes) in timers { args += [key, String(minutes)] }
-        if let disableSleep { args += ["disablesleep", disableSleep ? "1" : "0"] }
-        return args
+func writePower(_ arguments: [String]) throws {
+    let r = run("/usr/bin/sudo", ["-n", "/usr/bin/pmset"] + arguments)
+    guard r.ok else {
+        throw ProfileError.command(r.err.isEmpty ? "pmset exited with status \(r.status)." : r.err)
     }
+}
 
-    func matches(_ saved: Timers, _ live: LivePower?) -> Bool {
-        if let disableSleep, live?.sleepDisabled != disableSleep { return false }
-        let sources = [saved.ac, saved.batt].filter { !$0.isEmpty }
-        return timers.allSatisfy { key, value in
-            !sources.isEmpty && sources.allSatisfy { $0[key] == value }
-        }
-    }
+private let profileIO = ProfileIO(read: readTimers, sleepDisabled: { LivePower.read()?.sleepDisabled },
+                                  write: writePower, persist: { try $0.save(to: profileURL) })
+
+/// Read the elapsed time only, not keystrokes or mouse events.
+func idleSeconds() -> TimeInterval? {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+    guard service != IO_OBJECT_NULL else { return nil }
+    defer { IOObjectRelease(service) }
+    let value = IORegistryEntryCreateCFProperty(service, "HIDIdleTime" as CFString, kCFAllocatorDefault, 0)
+    guard let nanoseconds = value?.takeRetainedValue() as? NSNumber else { return nil }
+    return nanoseconds.doubleValue / 1_000_000_000
 }
 
 func isAuthorized() -> Bool {
@@ -349,7 +325,12 @@ func describe(_ key: String) -> String {
 final class Controller: NSObject, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
-    private var timers = Timers()
+    private var profile = TimerProfile()
+    private var profileError: String?
+    private var timers: Timers?
+    private var deadlineTimer: Timer?
+    private var deadlines = IdleDeadlines(now: ProcessInfo.processInfo.systemUptime)
+    private var sessionActive = true
     private var authorized = false
     private var live: LivePower?
     private var updateTimer: Timer?
@@ -359,7 +340,15 @@ final class Controller: NSObject, NSMenuDelegate {
         super.init()
         menu.delegate = self
         statusItem.menu = menu
+        do { profile = try TimerProfile.load(from: profileURL) }
+        catch { profileError = error.localizedDescription }
+        let notifications = NSWorkspace.shared.notificationCenter
+        for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidResignActiveNotification,
+                      NSWorkspace.sessionDidBecomeActiveNotification] {
+            notifications.addObserver(self, selector: #selector(sessionChanged(_:)), name: event, object: nil)
+        }
         refresh()
+        resetDeadlines()
         startUpdateChecks()
     }
 
@@ -369,18 +358,25 @@ final class Controller: NSObject, NSMenuDelegate {
         timers = readTimers()
         authorized = isAuthorized()
         live = LivePower.read()
-        guard let live else {
-            statusItem.button?.image = NSImage(systemSymbolName: "questionmark.circle",
-                                               accessibilityDescription: "Sleep status unavailable")
-            statusItem.button?.toolTip = "Could not read sleep status. Reopen the menu to retry."
-            return
-        }
-        let image = Controller.menuBarIcon(live.sleepDisabled ? "MenuBarZ" : "MenuBarZSlash")
-        let state = live.sleepDisabled ? "Stay Awake is on: system sleep paused" : "Stay Awake is off"
-        image?.accessibilityDescription = state
+        let on = profile.enabled
+        let mismatch = on && !profile.matches(timers, sleepDisabled: live?.sleepDisabled)
+        let state = profileError != nil ? "?" : mismatch ? "On !" : on ? "On" : "Off"
+        let image = Controller.menuBarIcon(on ? "MenuBarZ" : "MenuBarZSlash")
+        image?.accessibilityDescription = "SleepControl"
         statusItem.button?.image = image
-        statusItem.button?.toolTip = ([state, header("Display Sleep", "displaysleep"),
-                                       header("System Sleep", "sleep")] + live.blockers).joined(separator: "\n")
+        statusItem.button?.imagePosition = .imageLeading
+        statusItem.button?.title = " \(state)"
+        var summary = ["SleepControl \(state)"]
+        if let profileError { summary.append(profileError) }
+        else if mismatch { summary.append("Settings changed — choose On to reapply") }
+        else if on { summary.append(timerSummary(profile.custom)) }
+        else { summary.append("Using macOS settings") }
+        summary += live?.blockers ?? []
+        statusItem.button?.toolTip = summary.joined(separator: "\n")
+    }
+
+    private func timerSummary(_ pair: Intervals) -> String {
+        "Display: \(fmt(pair.display))  •  System: \(fmt(pair.system))"
     }
 
     private static var iconCache: [String: NSImage] = [:]
@@ -404,61 +400,57 @@ final class Controller: NSObject, NSMenuDelegate {
         return image
     }
 
-    private func header(_ label: String, _ key: String) -> String {
-        guard let value = timers.ac[key] ?? timers.batt[key] else { return "\(label): Unavailable" }
-        let paused = key == "sleep" && live?.sleepDisabled == true ? " (paused)" : ""
-        guard timers.split(key) else { return "\(label): \(fmt(value))\(paused)" }
-        return "\(label): \(fmt(value)) (AC) / \(fmt(timers.batt[key] ?? 0)) (Batt)\(paused)"
-    }
-
     // MARK: Menu construction
 
     func menuWillOpen(_ menu: NSMenu) {
         refresh()
         menu.removeAllItems()
-
-        if let live {
-            if authorized {
-                let toggle = add(menu, "Stay Awake (Idle & Lid Closed)", #selector(toggleStayAwake))
-                toggle.state = live.sleepDisabled ? .on : .off
-            } else if live.sleepDisabled {
-                addDisabled(menu, "Stay Awake is on: system sleep paused")
-            }
-            for line in live.blockers { addDisabled(menu, line) }
-        } else {
-            addDisabled(menu, "Sleep status unavailable — reopen to retry")
-        }
-
-        guard authorized else {
-            add(menu, "Set Up Permissions…", #selector(setupPermissions))
-            menu.addItem(.separator())
-            addDisabled(menu, "Changing sleep settings needs root.")
-            addDisabled(menu, "This grants passwordless pmset once.")
+        if let profileError {
+            addDisabled(menu, "Could not load saved timers")
+            addDisabled(menu, profileError)
             menu.addItem(.separator())
             addFooter(menu)
             return
         }
-
+        let on = add(menu, "On — Use SleepControl Timers", #selector(turnOn))
+        let off = add(menu, "Off — Use macOS Settings", #selector(turnOff))
+        on.state = profile.enabled ? .on : .off
+        off.state = profile.enabled ? .off : .on
+        if profile.enabled {
+            if !profile.matches(timers, sleepDisabled: live?.sleepDisabled) {
+                addDisabled(menu, "Settings changed — choose On to reapply")
+            }
+        } else if let timers {
+            for source in PowerSource.allCases {
+                guard let pair = timers[source] else { continue }
+                addDisabled(menu, "\(source.label) · \(timerSummary(pair))")
+            }
+        }
         menu.addItem(.separator())
+        if !profile.enabled { addDisabled(menu, "Saved timers · apply when On") }
+        addTimerMenu(menu, title: "Display Off", key: "displaysleep", value: profile.custom.display)
+        addTimerMenu(menu, title: "System Sleep", key: "sleep", value: profile.custom.system)
 
-        addDisabled(menu, header("Display Sleep", "displaysleep"))
-        addControls(menu, key: "displaysleep")
-
+        if let live {
+            if live.sleepDisabled { addDisabled(menu, "Old Stay Awake is active — choose On or Off to clear") }
+            for line in live.blockers { addDisabled(menu, line) }
+        } else {
+            addDisabled(menu, "Sleep status unavailable — reopen to retry")
+        }
+        if profile.enabled {
+            let enforce = add(menu, "Ignore App Sleep Delays", #selector(toggleEnforcement))
+            enforce.state = profile.overrideRequests ? .on : .off
+        }
         menu.addItem(.separator())
-
-        let system = NSMenuItem(title: header("System Sleep", "sleep"), action: nil, keyEquivalent: "")
-        let submenu = NSMenu()
-        addControls(submenu, key: "sleep")
-        system.submenu = submenu
-        menu.addItem(system)
-
-        menu.addItem(.separator())
+        if !authorized { add(menu, "Set Up Permissions…", #selector(setupPermissions)) }
         addFooter(menu)
     }
 
-    private func addControls(_ menu: NSMenu, key: String) {
-        let current = timers.value(key)
-
+    private func addTimerMenu(_ parent: NSMenu, title: String, key: String, value current: Int) {
+        let item = NSMenuItem(title: "\(title): \(fmt(current))", action: nil, keyEquivalent: "")
+        let menu = NSMenu()
+        item.submenu = menu
+        parent.addItem(item)
         for preset in kPresets {
             let item = NSMenuItem(title: fmt(preset), action: #selector(choose(_:)), keyEquivalent: "")
             item.target = self
@@ -516,9 +508,65 @@ final class Controller: NSObject, NSMenuDelegate {
 
     // MARK: Actions
 
-    @objc private func toggleStayAwake() {
-        guard let live else { return }
-        save(PowerChange(disableSleep: !live.sleepDisabled))
+    private func ensurePermission() -> Bool {
+        if !isAuthorized() { setupPermissions() }
+        return isAuthorized()
+    }
+
+    @objc private func turnOn() {
+        guard ensurePermission() else { return }
+        let current = LivePower.read()
+        var enforce = profile.overrideRequests
+        if current?.sleepDisabled == true || current?.blockers.isEmpty == false || enforce {
+            let a = NSAlert()
+            a.messageText = "Use SleepControl timers?"
+            var lines = [timerSummary(profile.custom)]
+            if current?.sleepDisabled == true { lines.append("This will turn off the previous Stay Awake setting.") }
+            lines += current?.blockers ?? []
+            lines.append("Ignore app delays to follow the timers even during playback. This can interrupt calls, downloads or other work.")
+            a.informativeText = lines.joined(separator: "\n\n")
+            let checkbox = NSButton(checkboxWithTitle: "Ignore App Sleep Delays", target: nil, action: nil)
+            checkbox.state = enforce ? .on : .off
+            checkbox.sizeToFit()
+            a.accessoryView = checkbox
+            a.addButton(withTitle: "Turn On")
+            a.addButton(withTitle: "Cancel")
+            guard present(a) == .alertFirstButtonReturn else { return }
+            enforce = checkbox.state == .on
+        }
+        performChange { try profile.turnOn(overrideRequests: enforce, io: profileIO) }
+    }
+
+    @objc private func turnOff() {
+        let clear = LivePower.read()?.sleepDisabled == true
+        guard profile.enabled || clear else { return }
+        if clear {
+            let a = NSAlert()
+            a.messageText = "Allow macOS to sleep?"
+            a.informativeText = "Stay Awake is blocking normal sleep. Turning it off lets macOS use its own timers."
+            a.addButton(withTitle: "Use macOS Settings")
+            a.addButton(withTitle: "Cancel")
+            guard present(a) == .alertFirstButtonReturn else { return }
+        }
+        guard ensurePermission() else { return }
+        performChange { try profile.turnOff(io: profileIO, clearLegacyOverride: clear) }
+    }
+
+    @objc private func toggleEnforcement() {
+        var next = profile
+        next.overrideRequests.toggle()
+        if next.overrideRequests {
+            let a = NSAlert()
+            a.messageText = "Ignore app sleep delays?"
+            a.informativeText = "While SleepControl is On and running, it will request display and system sleep after the selected periods of inactivity, even during playback. This can interrupt calls or downloads."
+            a.addButton(withTitle: "Follow Timers Anyway")
+            a.addButton(withTitle: "Cancel")
+            guard present(a) == .alertFirstButtonReturn else { return }
+        }
+        performChange {
+            try profileIO.persist(next)
+            profile = next
+        }
     }
 
     @objc private func choose(_ sender: NSMenuItem) {
@@ -545,10 +593,14 @@ final class Controller: NSObject, NSMenuDelegate {
     @objc private func revokePermissions() {
         let confirm = NSAlert()
         confirm.messageText = "Revoke passwordless pmset?"
-        confirm.informativeText = "Removes \(kSudoersPath). Sleep settings you already applied stay as they are — you just won't be able to change them from this menu until you set permissions up again."
+        confirm.informativeText = "This turns SleepControl off and restores your macOS timers before removing permission to change power settings."
         confirm.addButton(withTitle: "Revoke")
         confirm.addButton(withTitle: "Cancel")
         guard present(confirm) == .alertFirstButtonReturn else { return }
+        if profile.enabled {
+            turnOff()
+            guard !profile.enabled else { return }
+        }
         _ = removeSudoers()
         refresh()
     }
@@ -655,81 +707,59 @@ final class Controller: NSObject, NSMenuDelegate {
 
     // MARK: Writing
 
-    private func inverted(display: Int, system: Int) -> Bool {
-        // 0 means "never", i.e. infinitely far away, so it can never be the shorter timer.
-        display != 0 && system != 0 && system < display
-    }
-
-    /// pmset expects idle system sleep to be at or above display sleep (0 = never = infinite).
-    /// Rather than write a pair macOS will complain about, offer to move the other timer too.
-    private func apply(_ key: String, _ value: Int) {
-        var change = PowerChange(timers: [(key, value)])
-
-        let display = key == "displaysleep" ? value : timers.value("displaysleep")
-        let system = key == "sleep" ? value : timers.value("sleep")
-
-        // Apple ships this Mac with sleep=1 below displaysleep=30, so the pair is often already
-        // inverted before the app touches anything. Only speak up when *this* change causes it.
-        let wasInverted = inverted(display: timers.value("displaysleep"), system: timers.value("sleep"))
-        let willBeInverted = inverted(display: display, system: system)
-
-        if willBeInverted, !wasInverted {
-            let a = NSAlert()
-            a.messageText = "Sleep timers conflict"
-            a.informativeText = "System sleep (\(fmt(system))) is shorter than display sleep (\(fmt(display))). macOS expects system sleep to be at or above display sleep, and will warn about this combination."
-            a.addButton(withTitle: "Adjust Both to \(fmt(value))")
-            a.addButton(withTitle: "Set Anyway")
-            a.addButton(withTitle: "Cancel")
-            switch present(a) {
-            case .alertFirstButtonReturn:
-                change.timers.append((key == "displaysleep" ? "sleep" : "displaysleep", value))
-            case .alertSecondButtonReturn:
-                break
-            default:
-                return
-            }
-        }
-
-        // Check the final pair, including Adjust Both, before making any writes.
-        if change.setsSystemTimer {
-            guard let current = LivePower.read() else {
-                alert("Could not check Stay Awake", "No settings were changed. Reopen the menu and try again.", style: .warning)
-                return
-            }
-            if current.sleepDisabled {
-                let a = NSAlert()
-                a.messageText = "Turn off Stay Awake?"
-                a.informativeText = "Stay Awake blocks system sleep even with the lid open. Turn it off to use the \(fmt(value)) timer and allow sleep when the lid closes."
-                a.addButton(withTitle: "Turn Off & Set Timer")
-                a.addButton(withTitle: "Save Timer Paused")
-                a.addButton(withTitle: "Cancel")
-                switch present(a) {
-                case .alertFirstButtonReturn: change.disableSleep = false
-                case .alertSecondButtonReturn: break
-                default: return
-                }
-            }
-        }
-        save(change)
-    }
-
-    private func save(_ change: PowerChange) {
-        let r = run("/usr/bin/sudo", ["-n", "/usr/bin/pmset"] + change.arguments)
+    private func performChange(_ work: () throws -> Void) {
+        do { try work() }
+        catch { alert("Could not change sleep settings", error.localizedDescription, style: .warning) }
         refresh()
-        guard r.ok else {
-            alert("Could not change sleep settings",
-                  r.err.isEmpty ? "pmset exited with status \(r.status)." : r.err, style: .warning)
-            return
+        resetDeadlines()
+    }
+
+    private func apply(_ key: String, _ value: Int) {
+        var pair = profile.custom
+        if key == "displaysleep" { pair.display = value } else { pair.system = value }
+        if pair.system > 0 && (pair.display == 0 || pair.system < pair.display) {
+            let a = NSAlert()
+            a.messageText = "The Mac will sleep before the display timer"
+            a.informativeText = "System sleep also turns off the screen. Keep the two times as selected?"
+            a.addButton(withTitle: "Keep Both Times")
+            a.addButton(withTitle: "Cancel")
+            guard present(a) == .alertFirstButtonReturn else { return }
         }
-        guard change.matches(timers, live) else {
-            alert("Could not verify sleep settings",
-                  "macOS did not report the requested settings. Reopen the menu to check the current values.", style: .warning)
-            return
+        guard !profile.enabled || ensurePermission() else { return }
+        performChange { try profile.edit(pair, io: profileIO) }
+    }
+
+    // Native idle timers normally suffice. Only explicitly opted-in users get
+    // direct sleep requests when other apps keep the display or system awake.
+    @objc private func sessionChanged(_ note: Notification) {
+        if note.name == NSWorkspace.sessionDidResignActiveNotification { sessionActive = false }
+        if note.name == NSWorkspace.sessionDidBecomeActiveNotification { sessionActive = true }
+        resetDeadlines()
+    }
+
+    private func resetDeadlines() {
+        deadlineTimer?.invalidate()
+        deadlineTimer = nil
+        guard sessionActive, profile.enabled, profile.overrideRequests,
+              profile.custom.display > 0 || profile.custom.system > 0 else { return }
+        deadlines = IdleDeadlines(now: ProcessInfo.processInfo.systemUptime)
+        deadlineTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.checkDeadlines()
         }
-        if let app = live?.displayBlockers,
-           change.disableSleep == false || change.timers.contains(where: { $0.1 > 0 }) {
-            alert("\(app) is keeping the display awake",
-                  "Your settings were saved, but this can also delay system sleep. Try leaving full screen, stopping playback, or quitting the app. Reopen the menu to check again.", style: .informational)
+    }
+
+    private func checkDeadlines() {
+        guard let idle = idleSeconds(),
+              let action = deadlines.due(profile: profile, now: ProcessInfo.processInfo.systemUptime, idle: idle),
+              (try? TimerProfile.load(from: profileURL)) == profile,
+              profile.matches(readTimers(), sleepDisabled: LivePower.read()?.sleepDisabled) else { return }
+        if action == .display && CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return }
+        // Input may have arrived while querying pmset. Fail closed on missing data.
+        guard let latest = idleSeconds(), latest >= idle else { return }
+        do { try writePower([action.rawValue]) }
+        catch {
+            deadlineTimer?.invalidate()
+            alert("Could not follow idle timers", error.localizedDescription, style: .warning)
         }
     }
 
@@ -741,7 +771,7 @@ final class Controller: NSObject, NSMenuDelegate {
         a.addButton(withTitle: "Cancel")
 
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
-        field.stringValue = "\(timers.value(key))"
+        field.stringValue = String(key == "displaysleep" ? profile.custom.display : profile.custom.system)
         a.accessoryView = field
 
         a.window.initialFirstResponder = field
