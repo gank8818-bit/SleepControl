@@ -28,6 +28,10 @@ A menu bar app for macOS sleep settings.
   * On uses your Display Off and System Sleep timers.
   * Off restores your previous macOS timers for each power source.
   * While Off, you can edit the saved timers without changing macOS.
+  * Select a longer timer to match both or change only that timer.
+  * While On, use Stay Awake When Lid Closed for a temporary hold.
+    It ends on reopening or at the system idle limit (one hour for Never).
+    Keep the Mac ventilated. Turn off the hold before putting it in a bag.
   * To follow timers during playback, select Ignore App Sleep Delays
     when turning On. This may interrupt calls or downloads.
 

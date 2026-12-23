@@ -12,6 +12,25 @@ After five minutes without input, the screen can go dark while the Mac keeps wor
 After 30 minutes of total inactivity, the Mac can sleep. Using the Mac resets both timers.
 Choosing **Never** disables only that timer. System sleep also turns off the display.
 
+When you pick a longer time than the other timer, you can **set both** to that
+value, **change only the selected timer**, or **cancel**. For example, choosing
+30 minutes for System Sleep while Display Off is 10 minutes lets you keep 10/30
+or set both to 30. The same choices appear for a shorter system timer that would
+put the Mac to sleep before the display turns off.
+
+## Keep working with the lid closed
+
+Choose **On**, then **Stay Awake When Lid Closed** before closing your MacBook.
+This is a separate, temporary control. It keeps the Mac running, not the built-in
+screen lit. The hold ends when you reopen the lid, reach the System Sleep idle
+limit, uncheck it, choose Off or quit. For **Never**, the hold is limited to one
+hour. Enabling On by itself never starts a lid hold.
+
+macOS implements this using a system-wide sleep override, even while the lid is
+open. A separate safety process releases it if SleepControl exits unexpectedly.
+Keep the Mac ventilated and turn off the hold before putting it in a bag. macOS
+still determines whether to sleep after the hold ends.
+
 ## Switching between profiles
 
 - The first launch starts **Off**, without changing macOS. Each time you switch On,

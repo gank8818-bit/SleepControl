@@ -20,6 +20,48 @@ struct Intervals: Codable, Equatable {
     var valid: Bool { display >= 0 && system >= 0 }
 }
 
+/// A selection is a proposal. Never edit either timer until the user decides.
+struct TimerEdit {
+    enum Choice { case both, selectedOnly, cancel }
+    let display: Bool
+    let minutes: Int
+    let previous: Intervals
+
+    var other: Int { display ? previous.system : previous.display }
+    var offerMatch: Bool {
+        // Zero means Never, not a shorter duration. Also preserve the warning
+        // for a system timer that would sleep the Mac before the display.
+        minutes > 0 && other > 0 && (minutes > other || (!display && minutes < other))
+    }
+
+    func resolve(_ choice: Choice) -> Intervals? {
+        switch choice {
+        case .cancel: return nil
+        case .both: return Intervals(display: minutes, system: minutes)
+        case .selectedOnly:
+            return display ? Intervals(display: minutes, system: other)
+                           : Intervals(display: other, system: minutes)
+        }
+    }
+}
+
+/// A lid hold is a temporary session, never part of the saved On profile.
+struct LidSession {
+    let start: TimeInterval
+    private var sawClosed = false
+    init(now: TimeInterval) { start = now }
+
+    mutating func shouldEnd(closed: Bool?, now: TimeInterval, idle: TimeInterval?, system: Int) -> Bool {
+        if closed == true { sawClosed = true }
+        if sawClosed && closed == false { return true }
+        // Never is an explicit choice for the system timer, not permission to
+        // leave the persistent macOS sleep override set indefinitely.
+        let elapsed = max(0, now - start)
+        if system == 0 { return elapsed >= 3600 }
+        return min(elapsed, idle ?? elapsed) >= Double(system) * 60
+    }
+}
+
 typealias Timers = [PowerSource: Intervals]
 
 /// Don't replace a profile unless we can restore both timers for every source.
@@ -70,6 +112,11 @@ struct ProfileIO {
     var write: ([String]) throws -> Void
     var persist: (TimerProfile) throws -> Void
 
+    func setLidHold(_ enabled: Bool) throws {
+        try write(["-a", "disablesleep", enabled ? "1" : "0"])
+        guard sleepDisabled() == enabled else { throw ProfileError.mismatch }
+    }
+
     func restore(_ original: Timers) throws {
         for source in PowerSource.allCases {
             guard let pair = original[source] else { continue }
@@ -102,18 +149,18 @@ struct TimerProfile: Codable, Equatable {
         try JSONEncoder().encode(self).write(to: url, options: .atomic)
     }
 
-    func matches(_ timers: Timers?, sleepDisabled: Bool?) -> Bool {
-        guard enabled, sleepDisabled == false, let timers, !timers.isEmpty,
+    func matches(_ timers: Timers?, sleepDisabled: Bool?, lidHeld: Bool = false) -> Bool {
+        guard enabled, sleepDisabled == lidHeld, let timers, !timers.isEmpty,
               let original, original.keys.allSatisfy({ timers[$0] != nil }) else { return false }
         return timers.values.allSatisfy { $0 == custom }
     }
 
-    mutating func edit(_ pair: Intervals, io: ProfileIO) throws {
+    mutating func edit(_ pair: Intervals, io: ProfileIO, lidHeld: Bool = false) throws {
         guard pair.valid, pair.display <= 1440, pair.system <= 1440 else { throw ProfileError.invalid }
         var next = self
         next.custom = pair
         if enabled {
-            try activate(next, io: io)
+            try activate(next, io: io, lidHeld: lidHeld)
         } else {
             // Off means macOS owns the timers, even while editing presets.
             try io.persist(next)
@@ -127,7 +174,7 @@ struct TimerProfile: Codable, Equatable {
         try activate(next, io: io)
     }
 
-    private mutating func activate(_ proposed: TimerProfile, io: ProfileIO) throws {
+    private mutating func activate(_ proposed: TimerProfile, io: ProfileIO, lidHeld: Bool = false) throws {
         guard let before = io.read(), !before.isEmpty, io.sleepDisabled() != nil else {
             throw ProfileError.unreadable
         }
@@ -138,8 +185,12 @@ struct TimerProfile: Codable, Equatable {
         // enable the old global Stay Awake switch, not even during restoration.
         try io.persist(next)
         do {
-            try io.write(["-a"] + next.custom.arguments + ["disablesleep", "0"])
-            guard next.matches(io.read(), sleepDisabled: io.sleepDisabled()) else { throw ProfileError.mismatch }
+            // Editing a timer must not cancel a separately requested lid hold.
+            let sleepSwitch = lidHeld ? [] : ["disablesleep", "0"]
+            try io.write(["-a"] + next.custom.arguments + sleepSwitch)
+            guard next.matches(io.read(), sleepDisabled: io.sleepDisabled(), lidHeld: lidHeld) else {
+                throw ProfileError.mismatch
+            }
         } catch {
             do {
                 if io.read() != before { try io.restore(before) }
@@ -157,8 +208,7 @@ struct TimerProfile: Codable, Equatable {
         // Older releases could leave macOS sleep disabled even with no profile.
         // Only clear this machine-wide setting after an explicit confirmation.
         if clearLegacyOverride {
-            try io.write(["-a", "disablesleep", "0"])
-            guard io.sleepDisabled() == false else { throw ProfileError.mismatch }
+            try io.setLidHold(false)
         }
         guard let original else { return }
         // Keep the snapshot until ALL sources have been verified, so Off is retryable.

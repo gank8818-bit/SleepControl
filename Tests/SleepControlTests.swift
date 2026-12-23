@@ -15,8 +15,8 @@ final class FakeMac {
     var io: ProfileIO {
         ProfileIO(read: { self.timers }, sleepDisabled: { self.disabled }, write: { args in
             self.commands.append(args)
-            if args == ["-a", "disablesleep", "0"] {
-                if !self.skipWrite { self.disabled = false }
+            if args.count == 3 && args[1] == "disablesleep" {
+                if !self.skipWrite { self.disabled = args[2] == "1" }
                 return
             }
             precondition(self.saved.original != nil, "snapshot must precede any changes")
@@ -25,8 +25,11 @@ final class FakeMac {
             if self.skipWrite { return }
             let pair = Intervals(display: Int(args[2])!, system: Int(args[4])!)
             if args[0] == "-a" {
-                precondition(Array(args.dropFirst(5)) == ["disablesleep", "0"])
-                self.disabled = false
+                if args.count == 5 { precondition(self.disabled == true) }
+                else {
+                    precondition(Array(args.dropFirst(5)) == ["disablesleep", "0"])
+                    self.disabled = false
+                }
                 self.timers = self.timers?.mapValues { _ in pair }
             } else {
                 precondition(args.count == 5)
@@ -88,6 +91,56 @@ struct SleepControlTests {
         try migrated.turnOff(io: legacy.io, clearLegacyOverride: true)
         precondition(!migrated.enabled && legacy.disabled == false && legacy.timers == original)
         precondition(legacy.commands == [["-a", "disablesleep", "0"]])
+
+        let ten = Intervals(display: 10, system: 10)
+        let thirty = Intervals(display: 30, system: 30)
+        let system = TimerEdit(display: false, minutes: 30, previous: ten)
+        precondition(system.offerMatch && system.other == 10)
+        precondition(system.resolve(.both) == thirty)
+        precondition(system.resolve(.selectedOnly) == Intervals(display: 10, system: 30))
+        precondition(system.resolve(.cancel) == nil)
+        let display = TimerEdit(display: true, minutes: 30, previous: ten)
+        precondition(display.offerMatch && display.resolve(.both) == thirty)
+        precondition(display.resolve(.selectedOnly) == Intervals(display: 30, system: 10))
+        precondition(TimerEdit(display: false, minutes: 30, previous: Intervals(display: 10, system: 30)).offerMatch)
+        precondition(TimerEdit(display: false, minutes: 7, previous: ten).offerMatch)
+        precondition(!TimerEdit(display: true, minutes: 7, previous: ten).offerMatch)
+        precondition(!TimerEdit(display: false, minutes: 10, previous: ten).offerMatch)
+        precondition(!TimerEdit(display: false, minutes: 0, previous: ten).offerMatch)
+        precondition(!TimerEdit(display: true, minutes: 23, previous: Intervals(display: 1, system: 0)).offerMatch)
+
+        // Exercise the real EOF and subprocess lifetime with a harmless stand-in.
+        let watchdog = try LidWatchdog(cleanup: ["/bin/sh", "-c", "exit 42"])
+        Thread.sleep(forTimeInterval: 0.10)
+        precondition(watchdog.running)
+        precondition(watchdog.release() == 42)
+        precondition(!watchdog.running)
+
+        var hold = LidSession(now: 100)
+        precondition(!hold.shouldEnd(closed: false, now: 105, idle: 900, system: 1))
+        precondition(!hold.shouldEnd(closed: true, now: 110, idle: 10, system: 1))
+        precondition(!hold.shouldEnd(closed: nil, now: 115, idle: 15, system: 1))
+        precondition(hold.shouldEnd(closed: false, now: 118, idle: 18, system: 1))
+        hold = LidSession(now: 100)
+        precondition(!hold.shouldEnd(closed: true, now: 170, idle: 5, system: 1))
+        precondition(hold.shouldEnd(closed: true, now: 225, idle: 60, system: 1))
+        precondition(hold.shouldEnd(closed: true, now: 3700, idle: 0, system: 0))
+        precondition(hold.shouldEnd(closed: true, now: 160, idle: nil, system: 1))
+
+        let laptop = FakeMac(original)
+        var active = TimerProfile()
+        try active.turnOn(overrideRequests: false, io: laptop.io)
+        precondition(laptop.disabled == false)
+        try laptop.io.setLidHold(true)
+        precondition(active.matches(laptop.timers, sleepDisabled: laptop.disabled, lidHeld: true))
+        try active.edit(thirty, io: laptop.io, lidHeld: true)
+        precondition(laptop.disabled == true && active.original == original)
+        precondition(laptop.commands.last == ["-a", "displaysleep", "30", "sleep", "30"])
+        try laptop.io.setLidHold(false)
+        try active.turnOff(io: laptop.io)
+        precondition(laptop.disabled == false && laptop.timers == original)
+        laptop.skipWrite = true
+        expectFailure { try laptop.io.setLidHold(true) }
 
         let mac = FakeMac(original)
         var profile = TimerProfile()
@@ -172,7 +225,7 @@ struct SleepControlTests {
         precondition(clock.due(profile: profile, now: 300, idle: 300) == .system)
         try profile.turnOff(io: mac.io)
         precondition(clock.due(profile: profile, now: 800, idle: 400) == nil)
-        precondition(isNewer("v1.2.2", than: "1.2.1"))
-        print("SleepControl tests passed: profiles, storage, recovery, app blockers and idle deadlines")
+        precondition(isNewer("v1.2.3", than: "1.2.2"))
+        print("SleepControl tests passed: timer matching, lid holds, profiles, storage, recovery, app blockers and idle deadlines")
     }
 }

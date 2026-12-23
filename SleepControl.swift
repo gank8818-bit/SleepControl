@@ -116,6 +116,39 @@ func idleSeconds() -> TimeInterval? {
     return nanoseconds.doubleValue / 1_000_000_000
 }
 
+func lidClosed() -> Bool? {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+    guard service != IO_OBJECT_NULL else { return nil }
+    defer { IOObjectRelease(service) }
+    let state = IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)
+    return (state?.takeRetainedValue() as? NSNumber)?.boolValue
+}
+
+/// The pmset override outlives the app. Start a separate reader BEFORE enabling
+/// it. EOF (including a parent crash) clears the override. No user input or
+/// executable paths are interpolated into the command.
+final class LidWatchdog {
+    private let pipe = Pipe()
+    private let child = Process()
+    var running: Bool { child.isRunning }
+
+    init(cleanup: [String] = ["/usr/bin/sudo", "-n", "/usr/bin/pmset", "-a", "disablesleep", "0"]) throws {
+        child.executableURL = URL(fileURLWithPath: "/bin/sh")
+        child.arguments = ["-c", "read -r unused || exec \"$@\"", "SleepControl-lid"] + cleanup
+        child.standardInput = pipe
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+    }
+
+    @discardableResult
+    func release() -> Int32 {
+        try? pipe.fileHandleForWriting.close()
+        child.waitUntilExit()
+        return child.terminationStatus
+    }
+}
+
 func isAuthorized() -> Bool {
     run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-g"]).ok
 }
@@ -328,6 +361,9 @@ final class Controller: NSObject, NSMenuDelegate {
     private var profile = TimerProfile()
     private var profileError: String?
     private var timers: Timers?
+    private var lidSession: LidSession?
+    private var lidWatchdog: LidWatchdog?
+    private var holdingLid: Bool { lidSession != nil }
     private var deadlineTimer: Timer?
     private var deadlines = IdleDeadlines(now: ProcessInfo.processInfo.systemUptime)
     private var sessionActive = true
@@ -342,6 +378,8 @@ final class Controller: NSObject, NSMenuDelegate {
         statusItem.menu = menu
         do { profile = try TimerProfile.load(from: profileURL) }
         catch { profileError = error.localizedDescription }
+        NotificationCenter.default.addObserver(self, selector: #selector(cleanUpLid),
+                                               name: NSApplication.willTerminateNotification, object: nil)
         let notifications = NSWorkspace.shared.notificationCenter
         for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidResignActiveNotification,
                       NSWorkspace.sessionDidBecomeActiveNotification] {
@@ -359,7 +397,7 @@ final class Controller: NSObject, NSMenuDelegate {
         authorized = isAuthorized()
         live = LivePower.read()
         let on = profile.enabled
-        let mismatch = on && !profile.matches(timers, sleepDisabled: live?.sleepDisabled)
+        let mismatch = on && !profile.matches(timers, sleepDisabled: live?.sleepDisabled, lidHeld: holdingLid)
         let state = profileError != nil ? "?" : mismatch ? "On !" : on ? "On" : "Off"
         let image = Controller.menuBarIcon(on ? "MenuBarZ" : "MenuBarZSlash")
         image?.accessibilityDescription = "SleepControl"
@@ -371,6 +409,7 @@ final class Controller: NSObject, NSMenuDelegate {
         else if mismatch { summary.append("Settings changed — choose On to reapply") }
         else if on { summary.append(timerSummary(profile.custom)) }
         else { summary.append("Using macOS settings") }
+        if holdingLid { summary.append("Stay Awake When Lid Closed is active") }
         summary += live?.blockers ?? []
         statusItem.button?.toolTip = summary.joined(separator: "\n")
     }
@@ -417,7 +456,7 @@ final class Controller: NSObject, NSMenuDelegate {
         on.state = profile.enabled ? .on : .off
         off.state = profile.enabled ? .off : .on
         if profile.enabled {
-            if !profile.matches(timers, sleepDisabled: live?.sleepDisabled) {
+            if !profile.matches(timers, sleepDisabled: live?.sleepDisabled, lidHeld: holdingLid) {
                 addDisabled(menu, "Settings changed — choose On to reapply")
             }
         } else if let timers {
@@ -427,12 +466,25 @@ final class Controller: NSObject, NSMenuDelegate {
             }
         }
         menu.addItem(.separator())
+        if holdingLid || lidClosed() != nil {
+            if profile.enabled {
+                let lid = add(menu, "Stay Awake When Lid Closed", #selector(toggleLid))
+                lid.state = holdingLid ? .on : .off
+            } else {
+                addDisabled(menu, "Stay Awake When Lid Closed · requires On")
+            }
+            if holdingLid {
+                addDisabled(menu, profile.custom.system == 0 ? "Until reopened or 1 hour" :
+                            "Until reopened or idle for \(fmt(profile.custom.system))")
+            }
+            menu.addItem(.separator())
+        }
         if !profile.enabled { addDisabled(menu, "Saved timers · apply when On") }
         addTimerMenu(menu, title: "Display Off", key: "displaysleep", value: profile.custom.display)
         addTimerMenu(menu, title: "System Sleep", key: "sleep", value: profile.custom.system)
 
         if let live {
-            if live.sleepDisabled { addDisabled(menu, "Old Stay Awake is active — choose On or Off to clear") }
+            if live.sleepDisabled && !holdingLid { addDisabled(menu, "System sleep disabled — choose On or Off to clear") }
             for line in live.blockers { addDisabled(menu, line) }
         } else {
             addDisabled(menu, "Sleep status unavailable — reopen to retry")
@@ -513,8 +565,52 @@ final class Controller: NSObject, NSMenuDelegate {
         return isAuthorized()
     }
 
+    @objc private func toggleLid() {
+        if holdingLid {
+            performChange { try endLidHold() }
+            return
+        }
+        guard profile.enabled, ensurePermission() else { return }
+        guard let live = LivePower.read(), profile.matches(readTimers(), sleepDisabled: live.sleepDisabled) else {
+            alert("Choose On first", "Reapply your timers before starting a lid hold.", style: .warning)
+            return
+        }
+        let a = NSAlert()
+        a.messageText = "Keep this Mac running with the lid closed?"
+        let limit = profile.custom.system == 0 ? "one hour" : "\(fmt(profile.custom.system)) of inactivity"
+        a.informativeText = "The built-in display goes dark. System sleep is paused until you reopen the lid or reach \(limit). Keep the Mac ventilated and end the hold before putting it in a bag."
+        a.addButton(withTitle: "Stay Awake")
+        a.addButton(withTitle: "Cancel")
+        guard present(a) == .alertFirstButtonReturn else { return }
+        performChange {
+            guard lidClosed() == false, profileIO.sleepDisabled() == false else { throw ProfileError.unreadable }
+            let watchdog = try LidWatchdog()
+            lidWatchdog = watchdog
+            lidSession = LidSession(now: ProcessInfo.processInfo.systemUptime)
+            do {
+                try profileIO.setLidHold(true)
+                guard watchdog.running else { throw ProfileError.recovery }
+            } catch {
+                try endLidHold()
+                throw error
+            }
+        }
+    }
+
+    private func endLidHold() throws {
+        guard holdingLid else { return }
+        let watchdog = lidWatchdog
+        lidWatchdog = nil
+        watchdog?.release()
+        // Verify the watchdog's write and retry directly if necessary.
+        if profileIO.sleepDisabled() != false { try profileIO.setLidHold(false) }
+        lidSession = nil
+    }
+
+    @objc private func cleanUpLid() { try? endLidHold() }
+
     @objc private func turnOn() {
-        guard ensurePermission() else { return }
+        guard !holdingLid, ensurePermission() else { return }
         let current = LivePower.read()
         var enforce = profile.overrideRequests
         if current?.sleepDisabled == true || current?.blockers.isEmpty == false || enforce {
@@ -538,7 +634,7 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     @objc private func turnOff() {
-        let clear = LivePower.read()?.sleepDisabled == true
+        let clear = !holdingLid && LivePower.read()?.sleepDisabled == true
         guard profile.enabled || clear else { return }
         if clear {
             let a = NSAlert()
@@ -549,7 +645,10 @@ final class Controller: NSObject, NSMenuDelegate {
             guard present(a) == .alertFirstButtonReturn else { return }
         }
         guard ensurePermission() else { return }
-        performChange { try profile.turnOff(io: profileIO, clearLegacyOverride: clear) }
+        performChange {
+            try endLidHold()
+            try profile.turnOff(io: profileIO, clearLegacyOverride: clear)
+        }
     }
 
     @objc private func toggleEnforcement() {
@@ -715,24 +814,44 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     private func apply(_ key: String, _ value: Int) {
-        var pair = profile.custom
-        if key == "displaysleep" { pair.display = value } else { pair.system = value }
-        if pair.system > 0 && (pair.display == 0 || pair.system < pair.display) {
+        let edit = TimerEdit(display: key == "displaysleep", minutes: value, previous: profile.custom)
+        var choice = TimerEdit.Choice.selectedOnly
+        if edit.offerMatch {
+            let other = edit.display ? "System Sleep" : "Display Off"
+            let selected = edit.display ? "Display Off" : "System Sleep"
             let a = NSAlert()
-            a.messageText = "The Mac will sleep before the display timer"
-            a.informativeText = "System sleep also turns off the screen. Keep the two times as selected?"
+            a.messageText = "Set \(other) to \(fmt(value)) too?"
+            a.informativeText = "\(selected) will be \(fmt(value)). \(other) is currently \(fmt(edit.other))."
+            if (edit.display && value > edit.other) || (!edit.display && value < edit.other) {
+                a.informativeText += " System sleep also turns off the screen."
+            }
+            a.addButton(withTitle: "Set Both to \(fmt(value))")
+            a.addButton(withTitle: "Change Only \(selected)")
+            a.addButton(withTitle: "Cancel")
+            switch present(a) {
+            case .alertFirstButtonReturn: choice = .both
+            case .alertSecondButtonReturn: choice = .selectedOnly
+            default: choice = .cancel
+            }
+        } else if (edit.display && value == 0 && edit.other > 0) || (!edit.display && value > 0 && edit.other == 0) {
+            let a = NSAlert()
+            a.messageText = "System sleep also turns off the display"
+            a.informativeText = "Display Off is set to Never, but the screen still goes dark when the Mac sleeps."
             a.addButton(withTitle: "Keep Both Times")
             a.addButton(withTitle: "Cancel")
             guard present(a) == .alertFirstButtonReturn else { return }
         }
-        guard !profile.enabled || ensurePermission() else { return }
-        performChange { try profile.edit(pair, io: profileIO) }
+        guard let pair = edit.resolve(choice), !profile.enabled || ensurePermission() else { return }
+        performChange { try profile.edit(pair, io: profileIO, lidHeld: holdingLid) }
     }
 
     // Native idle timers normally suffice. Only explicitly opted-in users get
     // direct sleep requests when other apps keep the display or system awake.
     @objc private func sessionChanged(_ note: Notification) {
-        if note.name == NSWorkspace.sessionDidResignActiveNotification { sessionActive = false }
+        if note.name == NSWorkspace.sessionDidResignActiveNotification {
+            sessionActive = false
+            cleanUpLid()
+        }
         if note.name == NSWorkspace.sessionDidBecomeActiveNotification { sessionActive = true }
         resetDeadlines()
     }
@@ -740,25 +859,44 @@ final class Controller: NSObject, NSMenuDelegate {
     private func resetDeadlines() {
         deadlineTimer?.invalidate()
         deadlineTimer = nil
-        guard sessionActive, profile.enabled, profile.overrideRequests,
-              profile.custom.display > 0 || profile.custom.system > 0 else { return }
+        let enforce = profile.overrideRequests && (profile.custom.display > 0 || profile.custom.system > 0)
+        guard holdingLid || (sessionActive && profile.enabled && enforce) else { return }
         deadlines = IdleDeadlines(now: ProcessInfo.processInfo.systemUptime)
-        deadlineTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             self?.checkDeadlines()
         }
+        // A menu left open must not postpone the expiration of a lid hold.
+        RunLoop.main.add(timer, forMode: .common)
+        deadlineTimer = timer
     }
 
     private func checkDeadlines() {
-        guard let idle = idleSeconds(),
-              let action = deadlines.due(profile: profile, now: ProcessInfo.processInfo.systemUptime, idle: idle),
+        let now = ProcessInfo.processInfo.systemUptime
+        let idle = idleSeconds()
+        if holdingLid {
+            let expired = lidSession?.shouldEnd(closed: lidClosed(), now: now, idle: idle,
+                                                system: profile.custom.system) == true
+            if expired || !sessionActive || lidWatchdog?.running != true {
+                do { try endLidHold() }
+                catch {
+                    deadlineTimer?.invalidate()
+                    alert("Could not end the lid hold", "Choose Off to retry. \(error.localizedDescription)", style: .warning)
+                    return
+                }
+                refresh()
+                if !profile.overrideRequests { deadlineTimer?.invalidate(); return }
+            }
+        }
+        guard sessionActive, let idle,
+              let action = deadlines.due(profile: profile, now: now, idle: idle),
               (try? TimerProfile.load(from: profileURL)) == profile,
-              profile.matches(readTimers(), sleepDisabled: LivePower.read()?.sleepDisabled) else { return }
+              profile.matches(readTimers(), sleepDisabled: LivePower.read()?.sleepDisabled, lidHeld: holdingLid) else { return }
         if action == .display && CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return }
         // Input may have arrived while querying pmset. Fail closed on missing data.
         guard let latest = idleSeconds(), latest >= idle else { return }
         do { try writePower([action.rawValue]) }
         catch {
-            deadlineTimer?.invalidate()
+            if !holdingLid { deadlineTimer?.invalidate() }
             alert("Could not follow idle timers", error.localizedDescription, style: .warning)
         }
     }
