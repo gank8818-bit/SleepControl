@@ -116,16 +116,75 @@ struct SleepControlTests {
         precondition(watchdog.release() == 42)
         precondition(!watchdog.running)
 
-        var hold = LidSession(now: 100)
-        precondition(!hold.shouldEnd(closed: false, now: 105, idle: 900, system: 1))
-        precondition(!hold.shouldEnd(closed: true, now: 110, idle: 10, system: 1))
-        precondition(!hold.shouldEnd(closed: nil, now: 115, idle: 15, system: 1))
-        precondition(hold.shouldEnd(closed: false, now: 118, idle: 18, system: 1))
-        hold = LidSession(now: 100)
-        precondition(!hold.shouldEnd(closed: true, now: 170, idle: 5, system: 1))
-        precondition(hold.shouldEnd(closed: true, now: 225, idle: 60, system: 1))
-        precondition(hold.shouldEnd(closed: true, now: 3700, idle: 0, system: 0))
-        precondition(hold.shouldEnd(closed: true, now: 160, idle: nil, system: 1))
+        // v1.2.3 profiles did not include the new preference. Keep their timers
+        // and original settings but require explicit opt-in.
+        let old = Data(#"{"custom":{"display":45,"system":45},"original":["-b",{"display":10,"system":30},"-c",{"display":10,"system":30}],"overrideRequests":false}"#.utf8)
+        let previous = try JSONDecoder().decode(TimerProfile.self, from: old)
+        precondition(previous.enabled && !previous.wantsLidHold)
+        precondition(previous.custom == Intervals(display: 45, system: 45))
+        precondition(previous.original?[.battery] == Intervals(display: 10, system: 30))
+
+        let book = FakeMac(original)
+        var savedLid = TimerProfile()
+        try savedLid.edit(Intervals(display: 1, system: 1), io: book.io)
+        try savedLid.turnOn(overrideRequests: false, io: book.io)
+        var policy = LidPolicy()
+        func step(_ closed: Bool?, _ now: TimeInterval, _ idle: TimeInterval?, active: Bool = true) throws {
+            let action = policy.action(profile: savedLid, sessionActive: active, holding: book.disabled == true,
+                                       closed: closed, now: now, idle: idle)
+            if action == .acquire { try book.io.setLidHold(true) }
+            if action == .release { try book.io.setLidHold(false) }
+        }
+        try step(false, 0, 0)
+        precondition(book.disabled == false)
+        try savedLid.setLidPreference(true, io: book.io)
+        try step(false, 1, 0)
+        precondition(book.disabled == true)
+        let armedCommands = book.commands.count
+        for n in 1...5 {
+            try step(true, Double(n * 5), 4)
+            try step(false, Double(n * 5 + 1), 5)
+            precondition(savedLid.wantsLidHold && book.disabled == true)
+        }
+        precondition(book.commands.count == armedCommands) // No brief gap on reopening.
+        try step(nil, 27, 6)
+        try step(true, 30, 4)
+        try step(true, 86, 60)
+        precondition(book.disabled == false && savedLid.wantsLidHold)
+        try step(true, 90, 0) // A closed-lid wake must not restart the override.
+        precondition(book.disabled == false)
+        try step(false, 95, 90) // Reopening counts even if HID idle time is stale.
+        precondition(book.disabled == true)
+        try step(false, 155, 150)
+        precondition(book.disabled == false)
+        try step(false, 156, 151)
+        precondition(book.disabled == false)
+        try step(false, 160, 1)
+        precondition(book.disabled == true)
+        try step(false, 161, 2, active: false)
+        precondition(book.disabled == false && book.saved.wantsLidHold)
+        savedLid = try JSONDecoder().decode(TimerProfile.self, from: JSONEncoder().encode(book.saved))
+        policy = LidPolicy()
+        try step(false, 162, 0)
+        precondition(book.disabled == true && savedLid.original == original)
+        try savedLid.edit(Intervals(display: 1, system: 0), io: book.io, lidHeld: true)
+        try step(true, 4000, 3800)
+        precondition(book.disabled == true && savedLid.wantsLidHold) // Never has no one-hour cutoff.
+        try book.io.setLidHold(false)
+        try savedLid.turnOff(io: book.io)
+        try step(false, 4001, 0)
+        precondition(book.disabled == false && !savedLid.wantsLidHold && book.timers == original)
+        try savedLid.turnOn(overrideRequests: false, io: book.io)
+        try step(false, 4002, 0)
+        precondition(book.disabled == true && savedLid.wantsLidHold)
+        try savedLid.setLidPreference(false, io: book.io)
+        try step(false, 4003, 0)
+        try step(true, 4004, 1)
+        try step(false, 4005, 0)
+        precondition(book.disabled == false && !book.saved.wantsLidHold)
+        book.failSave = true
+        expectFailure { try savedLid.setLidPreference(true, io: book.io) }
+        precondition(!savedLid.wantsLidHold)
 
         let laptop = FakeMac(original)
         var active = TimerProfile()
@@ -225,7 +284,7 @@ struct SleepControlTests {
         precondition(clock.due(profile: profile, now: 300, idle: 300) == .system)
         try profile.turnOff(io: mac.io)
         precondition(clock.due(profile: profile, now: 800, idle: 400) == nil)
-        precondition(isNewer("v1.2.3", than: "1.2.2"))
-        print("SleepControl tests passed: timer matching, lid holds, profiles, storage, recovery, app blockers and idle deadlines")
+        precondition(isNewer("v1.2.4", than: "1.2.3"))
+        print("SleepControl tests passed: timer matching, repeated lid closes, rearming, migration, profiles, storage, recovery, app blockers and idle deadlines")
     }
 }

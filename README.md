@@ -20,16 +20,19 @@ put the Mac to sleep before the display turns off.
 
 ## Keep working with the lid closed
 
-Choose **On**, then **Stay Awake When Lid Closed** before closing your MacBook.
-This is a separate, temporary control. It keeps the Mac running, not the built-in
-screen lit. The hold ends when you reopen the lid, reach the System Sleep idle
-limit, uncheck it, choose Off or quit. For **Never**, the hold is limited to one
-hour. Enabling On by itself never starts a lid hold.
+Choose **On**, then check **Stay Awake When Lid Closed** once. It applies to
+**every lid close** until you uncheck it. Reopening the lid, waking the Mac,
+editing timers or restarting SleepControl does not clear your choice. The built-in
+screen still goes dark when closed.
 
-macOS implements this using a system-wide sleep override, even while the lid is
-open. A separate safety process releases it if SleepControl exits unexpectedly.
-Keep the Mac ventilated and turn off the hold before putting it in a bag. macOS
-still determines whether to sleep after the hold ends.
+- **System Sleep** still applies. At the idle limit, SleepControl lets macOS
+  sleep without unchecking the option. Activity with the lid open or reopening
+  the lid makes it ready for the next close. **Never** has no idle cutoff.
+- **Off** or quitting releases the hold. When SleepControl is running and **On**
+  again, it resumes the saved preference. Enable **Launch at Login** if desired.
+- macOS uses a system-wide sleep override, including while the lid is open.
+  Keep your Mac ventilated. Uncheck the option or select **Off** before putting
+  it in a bag.
 
 ## Switching between profiles
 

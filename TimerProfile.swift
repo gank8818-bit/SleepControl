@@ -45,20 +45,35 @@ struct TimerEdit {
     }
 }
 
-/// A lid hold is a temporary session, never part of the saved On profile.
-struct LidSession {
-    let start: TimeInterval
-    private var sawClosed = false
-    init(now: TimeInterval) { start = now }
+/// The saved checkbox and the live macOS override are deliberately separate.
+/// Keep the override armed across lid cycles. Release it at the system idle
+/// deadline, then wait for activity or a reopen before arming it again.
+struct LidPolicy {
+    enum Action { case acquire, release, none }
+    private var wasClosed = false
+    private var lastActivity: TimeInterval?
 
-    mutating func shouldEnd(closed: Bool?, now: TimeInterval, idle: TimeInterval?, system: Int) -> Bool {
-        if closed == true { sawClosed = true }
-        if sawClosed && closed == false { return true }
-        // Never is an explicit choice for the system timer, not permission to
-        // leave the persistent macOS sleep override set indefinitely.
-        let elapsed = max(0, now - start)
-        if system == 0 { return elapsed >= 3600 }
-        return min(elapsed, idle ?? elapsed) >= Double(system) * 60
+    mutating func action(profile: TimerProfile, sessionActive: Bool, holding: Bool,
+                         closed: Bool?, now: TimeInterval, idle: TimeInterval?) -> Action {
+        guard sessionActive, profile.wantsLidHold else {
+            self = LidPolicy()
+            return holding ? .release : .none
+        }
+        if let closed {
+            if wasClosed && !closed { lastActivity = now }
+            wasClosed = closed
+        }
+        // HID idle time can lag behind the lid sensor on wake. Count a reopen
+        // as activity, and keep advancing the clock if an idle read fails.
+        if let idle, idle.isFinite, idle >= 0 {
+            lastActivity = max(lastActivity ?? -.infinity, now - idle)
+        }
+        if lastActivity == nil { lastActivity = now }
+        let minutes = profile.custom.system
+        let expired = minutes > 0 && now - (lastActivity ?? now) >= Double(minutes) * 60
+        if holding { return expired ? .release : .none }
+        // Never arm during a closed-lid maintenance wake or when no lid exists.
+        return closed == false && !expired ? .acquire : .none
     }
 }
 
@@ -131,6 +146,17 @@ struct ProfileIO {
 struct TimerProfile: Codable, Equatable {
     var custom = Intervals(display: 10, system: 30)
     var overrideRequests = false
+    // Missing on profiles written before 1.2.4. Never opt users in on upgrade.
+    private var stayAwakeWhenLidClosed: Bool?
+    var wantsLidHold: Bool { enabled && stayAwakeWhenLidClosed == true }
+
+    mutating func setLidPreference(_ selected: Bool, io: ProfileIO) throws {
+        var next = self
+        next.stayAwakeWhenLidClosed = selected
+        try io.persist(next)
+        self = next
+    }
+
     // The snapshot belongs to ONE On → Off cycle. It survives relaunches and updates.
     private(set) var original: Timers?
     var enabled: Bool { original != nil }

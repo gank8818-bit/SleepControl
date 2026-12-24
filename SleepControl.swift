@@ -361,9 +361,10 @@ final class Controller: NSObject, NSMenuDelegate {
     private var profile = TimerProfile()
     private var profileError: String?
     private var timers: Timers?
-    private var lidSession: LidSession?
+    private var lidPolicy = LidPolicy()
+    private var lidError: String?
     private var lidWatchdog: LidWatchdog?
-    private var holdingLid: Bool { lidSession != nil }
+    private var holdingLid = false
     private var deadlineTimer: Timer?
     private var deadlines = IdleDeadlines(now: ProcessInfo.processInfo.systemUptime)
     private var sessionActive = true
@@ -409,7 +410,8 @@ final class Controller: NSObject, NSMenuDelegate {
         else if mismatch { summary.append("Settings changed — choose On to reapply") }
         else if on { summary.append(timerSummary(profile.custom)) }
         else { summary.append("Using macOS settings") }
-        if holdingLid { summary.append("Stay Awake When Lid Closed is active") }
+        if profile.wantsLidHold { summary.append("Stay Awake When Lid Closed: On") }
+        if let lidError { summary.append(lidError) }
         summary += live?.blockers ?? []
         statusItem.button?.toolTip = summary.joined(separator: "\n")
     }
@@ -466,16 +468,18 @@ final class Controller: NSObject, NSMenuDelegate {
             }
         }
         menu.addItem(.separator())
-        if holdingLid || lidClosed() != nil {
+        if profile.wantsLidHold || holdingLid || lidClosed() != nil {
             if profile.enabled {
                 let lid = add(menu, "Stay Awake When Lid Closed", #selector(toggleLid))
-                lid.state = holdingLid ? .on : .off
+                lid.state = profile.wantsLidHold ? .on : .off
             } else {
                 addDisabled(menu, "Stay Awake When Lid Closed · requires On")
             }
-            if holdingLid {
-                addDisabled(menu, profile.custom.system == 0 ? "Until reopened or 1 hour" :
-                            "Until reopened or idle for \(fmt(profile.custom.system))")
+            if let lidError {
+                addDisabled(menu, lidError)
+            } else if profile.wantsLidHold {
+                addDisabled(menu, profile.custom.system == 0 ? "Every lid close · no idle limit" :
+                            "Every lid close · sleep after \(fmt(profile.custom.system)) idle")
             }
             menu.addItem(.separator())
         }
@@ -566,34 +570,44 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     @objc private func toggleLid() {
-        if holdingLid {
-            performChange { try endLidHold() }
+        if profile.wantsLidHold {
+            performChange {
+                try endLidHold()
+                try profile.setLidPreference(false, io: profileIO)
+            }
             return
         }
         guard profile.enabled, ensurePermission() else { return }
         guard let live = LivePower.read(), profile.matches(readTimers(), sleepDisabled: live.sleepDisabled) else {
-            alert("Choose On first", "Reapply your timers before starting a lid hold.", style: .warning)
+            alert("Choose On first", "Reapply your timers before enabling closed-lid operation.", style: .warning)
             return
         }
         let a = NSAlert()
-        a.messageText = "Keep this Mac running with the lid closed?"
-        let limit = profile.custom.system == 0 ? "one hour" : "\(fmt(profile.custom.system)) of inactivity"
-        a.informativeText = "The built-in display goes dark. System sleep is paused until you reopen the lid or reach \(limit). Keep the Mac ventilated and end the hold before putting it in a bag."
+        a.messageText = "Stay awake every time you close the lid?"
+        let limit = profile.custom.system == 0 ? "System Sleep is set to Never." :
+                    "Your \(fmt(profile.custom.system)) System Sleep timer still applies."
+        a.informativeText = "This stays checked until you turn it off. \(limit) Keep the Mac ventilated and select Off before putting it in a bag."
         a.addButton(withTitle: "Stay Awake")
         a.addButton(withTitle: "Cancel")
         guard present(a) == .alertFirstButtonReturn else { return }
-        performChange {
-            guard lidClosed() == false, profileIO.sleepDisabled() == false else { throw ProfileError.unreadable }
-            let watchdog = try LidWatchdog()
-            lidWatchdog = watchdog
-            lidSession = LidSession(now: ProcessInfo.processInfo.systemUptime)
-            do {
-                try profileIO.setLidHold(true)
-                guard watchdog.running else { throw ProfileError.recovery }
-            } catch {
-                try endLidHold()
-                throw error
-            }
+        performChange { try profile.setLidPreference(true, io: profileIO) }
+    }
+
+    private func beginLidHold() throws {
+        guard !holdingLid, lidClosed() == false,
+              try TimerProfile.load(from: profileURL) == profile,
+              profile.matches(readTimers(), sleepDisabled: profileIO.sleepDisabled()) else {
+            throw ProfileError.mismatch
+        }
+        let watchdog = try LidWatchdog()
+        lidWatchdog = watchdog
+        holdingLid = true
+        do {
+            try profileIO.setLidHold(true)
+            guard watchdog.running else { throw ProfileError.recovery }
+        } catch {
+            try endLidHold()
+            throw error
         }
     }
 
@@ -604,7 +618,7 @@ final class Controller: NSObject, NSMenuDelegate {
         watchdog?.release()
         // Verify the watchdog's write and retry directly if necessary.
         if profileIO.sleepDisabled() != false { try profileIO.setLidHold(false) }
-        lidSession = nil
+        holdingLid = false
     }
 
     @objc private func cleanUpLid() { try? endLidHold() }
@@ -859,8 +873,10 @@ final class Controller: NSObject, NSMenuDelegate {
     private func resetDeadlines() {
         deadlineTimer?.invalidate()
         deadlineTimer = nil
+        lidError = nil
+        if !profile.wantsLidHold { lidPolicy = LidPolicy() }
         let enforce = profile.overrideRequests && (profile.custom.display > 0 || profile.custom.system > 0)
-        guard holdingLid || (sessionActive && profile.enabled && enforce) else { return }
+        guard holdingLid || (sessionActive && profile.enabled && (enforce || profile.wantsLidHold)) else { return }
         deadlines = IdleDeadlines(now: ProcessInfo.processInfo.systemUptime)
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             self?.checkDeadlines()
@@ -868,23 +884,38 @@ final class Controller: NSObject, NSMenuDelegate {
         // A menu left open must not postpone the expiration of a lid hold.
         RunLoop.main.add(timer, forMode: .common)
         deadlineTimer = timer
+        // Arm before the next close, including immediately after launch or wake.
+        if profile.wantsLidHold || holdingLid { checkDeadlines() }
     }
 
     private func checkDeadlines() {
         let now = ProcessInfo.processInfo.systemUptime
         let idle = idleSeconds()
-        if holdingLid {
-            let expired = lidSession?.shouldEnd(closed: lidClosed(), now: now, idle: idle,
-                                                system: profile.custom.system) == true
-            if expired || !sessionActive || lidWatchdog?.running != true {
-                do { try endLidHold() }
-                catch {
+        if profile.wantsLidHold || holdingLid {
+            let action = lidPolicy.action(profile: profile, sessionActive: sessionActive,
+                                          holding: holdingLid, closed: lidClosed(), now: now, idle: idle)
+            do {
+                if holdingLid && lidWatchdog?.running != true {
+                    try endLidHold()
+                    refresh()
+                } else if action == .release {
+                    try endLidHold()
+                    refresh()
+                } else if action == .acquire && lidError == nil {
+                    try beginLidHold()
+                    refresh()
+                }
+            } catch {
+                // Do not retry a failed privileged write every two seconds. Leave
+                // the user's preference intact and show how to recover instead.
+                lidError = holdingLid ? "Could not release sleep override — choose Off to retry" :
+                                        "Lid hold unavailable — choose On to retry"
+                refresh()
+                if holdingLid {
                     deadlineTimer?.invalidate()
                     alert("Could not end the lid hold", "Choose Off to retry. \(error.localizedDescription)", style: .warning)
-                    return
                 }
-                refresh()
-                if !profile.overrideRequests { deadlineTimer?.invalidate(); return }
+                return
             }
         }
         guard sessionActive, let idle,
@@ -896,7 +927,7 @@ final class Controller: NSObject, NSMenuDelegate {
         guard let latest = idleSeconds(), latest >= idle else { return }
         do { try writePower([action.rawValue]) }
         catch {
-            if !holdingLid { deadlineTimer?.invalidate() }
+            if !profile.wantsLidHold && !holdingLid { deadlineTimer?.invalidate() }
             alert("Could not follow idle timers", error.localizedDescription, style: .warning)
         }
     }
